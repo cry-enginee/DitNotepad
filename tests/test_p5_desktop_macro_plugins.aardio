@@ -1,0 +1,225 @@
+// tests/test_p5_desktop_macro_plugins.aardio
+// 方向 1（完整桌面 UI/工具栏按钮/原生菜单/DPI 150%/鼠标点击/键盘导航/11 面板绘制）+ 方向 2（P5 宏/Run 11 变量与 HMAC/DIT 原生插件/N++ ABI 桥）双架构全量验收
+
+import win.ui;
+import ditnotepad.d2d.d2d1;
+import ditnotepad.d2d.com_vtable;
+import ditnotepad.ui.workspace_model;
+import ditnotepad.ui.docking_panels;
+import ditnotepad.ui.desktop_shell;
+import ditnotepad.lang.lexer_engine;
+import ditnotepad.persistence.session_config;
+import ditnotepad.automation.macro_run;
+import ditnotepad.plugins.plugin_host;
+
+var assert = function(cond, msg) {
+	if(!cond) error("ASSERT FAILED: " ++ tostring(msg), 2);
+};
+
+var arch = ditnotepad.d2d.com_vtable.is64 ? "x64" : "x86";
+
+// 1. EditorView 完整键盘导航、UTF-8 deleteForward、Smart Home、selectWordAt
+var doc = ditnotepad.core.PieceTree('  hello 世界\r\nsecond line\r\nthird');
+var view = ditnotepad.editor.EditorView("main", doc);
+view.setCursor(2);
+view.moveHorizontal(1, false, true); // Ctrl+Right 跳过 "hello"
+assert(view.primaryCursor().caret == 7, "Ctrl+Right word jump");
+view.selectWordAt(3);
+assert(view.getSelectedText() == "hello", "selectWordAt 'hello'");
+view.setCursor(0);
+view.moveLineBoundary(false, false); // Smart Home -> 跳到缩进首列 2
+assert(view.primaryCursor().caret == 2, "Smart Home to indent col 2");
+view.setCursor(8); // 指向 '世'
+view.deleteForward();
+assert(doc.getLine(1) == "  hello 界", "UTF-8 deleteForward removed whole CJK char");
+view.moveVertical(1, false);
+assert(view.getCaretStatus().line == 2, "moveVertical down to line 2");
+
+// 2. 宏引擎：录制、回放、多次运行至 EOF 与持久化
+var tmpDir = io.fullpath("tests/_tmp/p5_test");
+io.createDir(tmpDir);
+var macro = ditnotepad.automation.MacroEngine(io.joinpath(tmpDir, "macros.json"));
+var mDoc = ditnotepad.core.PieceTree('item1\r\nitem2\r\nitem3\r\n');
+var mView = ditnotepad.editor.EditorView("main", mDoc);
+mView.setCursor(0);
+macro.startRecording();
+macro.recordStep("home", false);
+macro.recordStep("insert", "- ");
+macro.recordStep("moveV", 1, false);
+assert(macro.stopRecording() == 3, "recorded 3 steps");
+var runs = macro.runMultipleTimes(null, mView, 0, true);
+assert(runs == 3, "runUntilEof ran 3 times, got " ++ tostring(runs));
+assert(mDoc.getText() == '- item1\r\n- item2\r\n- item3\r\n', "macro runUntilEof result: " ++ mDoc.getText());
+assert(macro.saveMacro("BulletList", "Ctrl+Shift+B"), "saveMacro");
+assert(macro.persistToFile(), "persist macros");
+var macro2 = ditnotepad.automation.MacroEngine(io.joinpath(tmpDir, "macros.json"));
+assert(macro2.loadFromFile() == 1 && macro2.savedMacros[1].name == "BulletList", "reload macros");
+
+// 3. Run 外部命令引擎：完整 11 变量展开 + HMAC-SHA256 防篡改校验
+var wb = ditnotepad.ui.WorkspaceModel();
+var testFile = io.joinpath(tmpDir, "hello_world.aardio");
+string.save(testFile, 'var alpha = 123;\r\nvar beta = 456;\r\n');
+wb.openFile(testFile);
+wb.mainView.setCursor(5); // 位于 "alpha" 内
+var expanded = ditnotepad.automation.expandRunVariables(
+	"$(FILE_NAME)|$(NAME_PART)|$(EXT_PART)|$(CURRENT_WORD)|$(CURRENT_LINE)|$(CURRENT_COLUMN)|$(CURRENT_LINESTR)",
+	wb
+);
+assert(expanded == "hello_world.aardio|hello_world|aardio|alpha|1|6|var alpha = 123;", "Run 11 variables expand: " ++ expanded);
+var fullDirCheck = ditnotepad.automation.expandRunVariables("$(FULL_CURRENT_PATH)|$(CURRENT_DIRECTORY)|$(NPP_DIRECTORY)|$(NPP_FULL_FILE_PATH)", wb);
+assert(string.indexOf(fullDirCheck, "hello_world.aardio") != null && #fullDirCheck > 20, "Run path variables expanded");
+
+var runMgr = ditnotepad.automation.RunCommandManager(io.joinpath(tmpDir, "run_cmds.json"));
+runMgr.addCommand("Run Test", "cmd /c echo $(FILE_NAME)");
+assert(runMgr.saveSigned(), "saveSigned HMAC");
+var okVerify, why = runMgr.loadAndVerify();
+assert(okVerify && why == "ok", "HMAC verify passed");
+// 模拟外部篡改命令 -> 必须被 HMAC 拦截
+var tampered = string.replace(string.load(runMgr.storePath), "echo", "calc");
+string.save(runMgr.storePath, tampered);
+var okTamper, whyTamper = runMgr.loadAndVerify();
+assert(!okTamper && whyTamper == "hmac_mismatch", "HMAC blocked tampered run_cmds.json");
+
+// 4. DIT 原生多语言脚本插件宿主 + 示例插件真实加载/事件/命令/卸载 + N++ DLL ABI 布局校验
+var dock = ditnotepad.ui.DockingManager();
+var cfg = ditnotepad.persistence.ConfigStore(tmpDir);
+var pm = ditnotepad.plugins.PluginManager(wb, dock, cfg);
+var plCnt = pm.scanPluginsDir(io.fullpath("plugins"));
+assert(plCnt >= 1, "scanned >= 1 DIT native plugin");
+assert(pm.emitEvent("onDocSave", { path = testFile }) >= 1, "plugin onDocSave hook fired");
+var okStat, stats = pm.executeCommand("sample-word-stats.countWords");
+assert(okStat && stats != null && stats.words >= 4 && stats.saveEvents == 1, "plugin countWords command");
+var okBan = pm.executeCommand("sample-word-stats.prependBanner");
+assert(okBan && string.startWith(wb.getActiveBuffer().doc.getText(), "// [DitNotepad Plugin Banner]"), "plugin prependBanner modified doc");
+assert(pm.unloadPlugin("sample-word-stats") && #pm.listPlugins() == 0, "plugin clean unload");
+
+var nppBridge = ditnotepad.plugins.NppDllPluginBridge(100, 200, 300);
+var expectedSize = ditnotepad.d2d.com_vtable.is64 ? 24 : 12;
+assert(raw.sizeof(nppBridge.nppData) == expectedSize, "NppData ABI size " ++ tostring(expectedSize));
+assert(nppBridge.handleNppmMessage(ditnotepad.plugins.NPPM_GETNPPVERSION, 0, 0, wb) > 0, "NPPM_GETNPPVERSION");
+assert(nppBridge.handleNppmMessage(ditnotepad.plugins.NPPM_GETNBOPENFILES, 0, 0, wb) >= 1, "NPPM_GETNBOPENFILES");
+
+// 5. 完整桌面 UI 壳：原生 12 顶栏菜单 + D2D 21 个工具栏按钮 + 150% 高 DPI 渲染 + 点击工具栏切换主题/分屏/面板
+var frm = win.form(text="P5 Desktop Shell Verify"; right=1280; bottom=800);
+var hMenu = ditnotepad.ui.attachNativeMenuBar(frm.hwnd);
+assert(hMenu != null && hMenu != 0, "12-menu native menu bar attached");
+var r = ditnotepad.d2d.D2DRenderer(frm.hwnd, 1920, 1200);
+r.setDpi(144.0); // 150% DPI 缩放测试（物理 1920x1200 -> 逻辑 1280x800 DIP）
+
+dock.setPanelVisible("folder_workspace", true);
+dock.setPanelVisible("document_map", true);
+dock.setPanelVisible("search_results", true);
+var shell = ditnotepad.ui.DesktopShell({
+	hwnd = frm.hwnd;
+	workspace = wb;
+	docking = dock;
+	lexer = ditnotepad.lang.LexerEngine();
+	configStore = cfg;
+	macroEngine = macro;
+	pluginMgr = pm;
+});
+var lexCb = function(row, line, lg) { return shell.lexer.tokenizeLine(row, line, lg); };
+assert(shell.paintFrame(r, 1280, 800, lexCb), "DesktopShell 150% DPI full frame paint");
+assert(#shell.hitZones >= 20, "registered >= 20 clickable toolbar/tab/dock hit zones, got " ++ tostring(#shell.hitZones));
+
+// 模拟点击工具栏“分屏”按钮与“新建”按钮
+var splitHit = null;
+var newHit = null;
+for(i = 1; #shell.hitZones; 1) {
+	if(shell.hitZones[i].id == "tb_split") splitHit = shell.hitZones[i];
+	if(shell.hitZones[i].id == "tb_new") newHit = shell.hitZones[i];
+}
+assert(splitHit != null && newHit != null, "toolbar split & new buttons present");
+assert(shell.handleLeftDown(splitHit.x + 5, splitHit.y + 5, false, false, false, false), "click toolbar split");
+assert(wb.splitVisible == true, "split view toggled ON via toolbar click");
+var totalBefore = #wb.mainTabs + #wb.subTabs;
+assert(shell.handleLeftDown(newHit.x + 5, newHit.y + 5, false, false, false, false), "click toolbar new");
+assert((#wb.mainTabs + #wb.subTabs) == totalBefore + 1, "new tab created via toolbar click");
+assert(shell.paintFrame(r, 1280, 800, lexCb), "paint split + multi-tab + 3 dock panels");
+
+// 验证一级菜单点击展开 -> 鼠标横滑到其他一级菜单无缝自动切换 -> ESC 关闭
+var menuFile = null;
+var menuEdit = null;
+var menuSearch = null;
+for(i = 1; #shell.hitZones; 1) {
+	var z = shell.hitZones[i];
+	if(z.id == "menu_file") menuFile = z;
+	if(z.id == "menu_edit") menuEdit = z;
+	if(z.id == "menu_search") menuSearch = z;
+}
+assert(menuFile != null && menuEdit != null && menuSearch != null, "top-level menus registered");
+assert(shell.handleLeftDown(menuFile.x + 5, menuFile.y + 5, false, false, false, false), "click File menu");
+assert(shell.openMenuIdx == 1, "File menu opened");
+assert(shell.paintFrame(r, 1280, 800, lexCb), "paint open D2D File dropdown");
+assert(shell.handleMouseMove(menuEdit.x + 5, menuEdit.y + 5), "hover over Edit menu switches immediately");
+assert(shell.openMenuIdx == 2, "switched to Edit menu without clicking");
+assert(shell.handleMouseMove(menuSearch.x + 5, menuSearch.y + 5), "hover over Search menu switches immediately");
+assert(shell.openMenuIdx == 3, "switched to Search menu without clicking");
+assert(shell.handleMenuKey(0x1B/*ESC*/) && shell.openMenuIdx === null, "ESC closes menu");
+
+// 6. 验证撤销/重做端到端可用性 + 工具栏图标启用/禁用状态限制 + 编辑区/标签栏右键菜单
+var CMD = ditnotepad.ui.CMD;
+var avUndo = wb.getActiveView();
+avUndo.doc.clearUndoHistory();
+avUndo.setCursor(0, false);
+assert(!shell.isCommandEnabled(CMD.EDIT_UNDO), "undo disabled when stack empty");
+assert(!shell.isCommandEnabled(CMD.EDIT_REDO), "redo disabled when stack empty");
+assert(!shell.isCommandEnabled(CMD.EDIT_CUT) && !shell.isCommandEnabled(CMD.EDIT_COPY), "cut/copy disabled without selection");
+assert(!shell.executeCommand(CMD.EDIT_UNDO), "disabled undo rejected by executeCommand");
+
+avUndo.insertText("Alpha");
+avUndo.insertText("Beta");
+assert(shell.isCommandEnabled(CMD.EDIT_UNDO) && !shell.isCommandEnabled(CMD.EDIT_REDO), "undo enabled after edit, redo still disabled");
+assert(shell.executeCommand(CMD.EDIT_UNDO), "undo step 1 succeeds");
+assert(avUndo.doc.getText() == "Alpha" && avUndo.primaryCursor().caret == 5, "undo restored text and cursor offset");
+assert(shell.isCommandEnabled(CMD.EDIT_UNDO) && shell.isCommandEnabled(CMD.EDIT_REDO), "both undo and redo enabled");
+assert(shell.executeCommand(CMD.EDIT_REDO), "redo step 1 succeeds");
+assert(avUndo.doc.getText() == "AlphaBeta" && avUndo.primaryCursor().caret == 9, "redo restored text and cursor offset");
+
+// 验证编辑区右键菜单（带选区保留）与标签栏右键菜单
+avUndo.setSelection(0, 5);
+assert(shell.isCommandEnabled(CMD.EDIT_CUT) && shell.isCommandEnabled(CMD.EDIT_COPY), "cut/copy enabled with selection");
+assert(shell.paintFrame(r, 1280, 800, lexCb), "paint before context menu");
+var edHit = null;
+var tabHit = null;
+for(i = 1; #shell.hitZones; 1) {
+	if(shell.hitZones[i].id == "editor_main") edHit = shell.hitZones[i];
+	if(shell.hitZones[i].id == "tab_1") tabHit = shell.hitZones[i];
+}
+assert(edHit != null && tabHit != null, "editor and tab hit zones registered");
+assert(shell.openContextMenu(edHit.x + 80, edHit.y + 40) && shell.ctxMenu != null && shell.ctxMenu.kind == "editor", "open editor context menu");
+assert(shell.paintFrame(r, 1280, 800, lexCb), "paint editor context menu");
+assert(shell.handleMenuKey(0x1B/*ESC*/) && shell.ctxMenu === null, "ESC closes editor context menu");
+
+assert(shell.openContextMenu(tabHit.x + 20, tabHit.y + 10) && shell.ctxMenu != null && shell.ctxMenu.kind == "tab", "open tab context menu");
+assert(shell.paintFrame(r, 1280, 800, lexCb), "paint tab context menu");
+assert(shell.handleMenuKey(0x1B/*ESC*/) && shell.ctxMenu === null, "ESC closes tab context menu");
+
+// 7. 验证 24 页交互式配置中心（Direct2D 全控件表单 + 保存往返）与 Markdown GFM 词法 + GPU 实时预览
+var dPrefs = ditnotepad.ui.createPreferencesDialog(frm.hwnd, true, cfg, function() {
+	shell.applyPrefsToWorkspace();
+});
+assert(#ditnotepad.ui.PREF_SCHEMA == 24, "24 interactive preference pages schema");
+assert(dPrefs.selectPage(13), "select Indentation page 13");
+dPrefs.draft.indentation.tabSize = 2;
+dPrefs.draft.indentation.replaceBySpace = true;
+assert(dPrefs.applyAndSave(), "applyAndSave preferences center");
+assert(cfg.prefs.indentation.tabSize == 2 && wb.mainView.tabWidth == 2 && wb.mainView.tabsToSpaces == true, "preferences applied live to EditorView");
+dPrefs.close();
+
+var mdBuf = wb.newDocument('# Title\r\n**bold** *italic* `code` [link](https://x.io)\r\n- [x] done\r\n| A | B |\r\n|---|---|\r\n| 1 | 2 |\r\n```aardio\r\nvar x = 1;\r\n```\r\n', { lang = "markdown" });
+var mdBlocks = ditnotepad.ui.parseMarkdownBlocks(mdBuf.doc.getText());
+assert(#mdBlocks >= 5, "Markdown GFM blocks parsed (heading/para/list/table/code), got " ++ tostring(#mdBlocks));
+var mdToks = shell.lexer.tokenizeLine(2, '**bold** *italic* `code` [link](https://x.io)', "markdown");
+assert(#mdToks >= 4, "Markdown GFM inline lexer tokens");
+assert(shell.executeCommand(CMD.VIEW_PANEL_MDPREVIEW), "toggle Markdown live preview ON");
+assert(dock.panels["markdown_preview"].visible == true, "markdown_preview panel visible");
+assert(shell.paintFrame(r, 1280, 800, lexCb), "paint side-by-side Markdown GPU preview");
+assert(shell.executeCommand(CMD.MD_BOLD), "Markdown bold helper command");
+assert(string.indexOf(mdBuf.doc.getText(), "**") != null, "Markdown bold inserted");
+
+dock.release();
+r.release();
+frm.close();
+
+io.print("[PASS] test_p5_desktop_macro_plugins (" ++ arch ++ "): Menu + 21 Toolbar Buttons + 150% DPI + Macro(EOF) + Run(11 vars+HMAC) + DIT Plugins + N++ ABI OK");

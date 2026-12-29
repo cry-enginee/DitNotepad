@@ -1,0 +1,70 @@
+// tests/test_p0_pcre2_abi.aardio
+// P0 双架构 PCRE2-8 FFI（UTF-8 + UCP + JIT + ANYCRLF + Notepad++ 替换模板）验证
+
+import ditnotepad.search.regex_engine;
+import ditnotepad.d2d.com_vtable;
+
+var rx = ditnotepad.search;
+var assert = function(cond, msg) {
+	if(!cond) error("ASSERT FAILED: " ++ tostring(msg), 2);
+};
+
+var arch = ditnotepad.d2d.com_vtable.is64 ? "x64" : "x86";
+assert(rx.isPcre2Available(), "[" ++ arch ++ "] pcre2-8.dll available");
+assert(rx.isJitSupported(), "[" ++ arch ++ "] PCRE2 JIT supported");
+
+// 1. UTF-8 中文整字符匹配（`.` 不得劈碎 3 字节汉字）
+var reDot, err = rx.compile("^.$");
+assert(reDot != null, "compile ^.$: " ++ tostring(err));
+assert(reDot.jitEnabled, "JIT compiled");
+var mCn = reDot.exec("中", 0);
+assert(mCn != null && mCn.start == 0 && mCn.end == 3, "UTF-8 single char match '中'");
+reDot.free();
+
+// 2. Unicode 属性 \p{Han}+ 与命名捕获 + 后瞻 + \K（注意 aardio 双引号为原始字面串，单反斜杠即可）
+var reHan = rx.compile("(?<=用户：)(?<name>\p{Han}+)-\K\d+");
+assert(reHan != null, "compile lookbehind+named+Han+\K");
+var sample = "记录 用户：张三-9527 完成";
+var mHan = reHan.exec(sample, 0);
+assert(mHan != null, "match lookbehind+\K");
+assert(string.slice(sample, mHan.start + 1, mHan.end) == "9527", "\K reset match start to 9527");
+var nameIdx = reHan.groupNumber("name");
+assert(nameIdx == 1, "named group 'name' index=1");
+var gName = mHan.groups[nameIdx];
+assert(string.slice(sample, gName.start + 1, gName.end) == "张三", "named group captured 张三");
+reHan.free();
+
+// 3. ANYCRLF 与 \R
+var reLine = rx.compile("^foo$");
+var allLines = reLine.findAll('foo\r\nbar\r\nfoo\n');
+assert(#allLines == 2, "ANYCRLF ^foo$ matches CRLF and LF lines, got " ++ tostring(#allLines));
+reLine.free();
+
+var reR = rx.compile("\R");
+var rRes, rCnt = reR.replaceAll('a\r\nb\nc\rd', "|", true);
+assert(rRes == "a|b|c|d" && rCnt == 3, "\R matches CRLF/LF/CR");
+reR.free();
+
+// 4. 零宽匹配防死循环（^ 替换）
+var reZero = rx.compile("^");
+var zRes, zCnt = reZero.replaceAll('a\nb\nc', "> ", true);
+assert(zRes == '> a\n> b\n> c' && zCnt == 3, "zero-width ^ replaceAll");
+reZero.free();
+
+// 5. Notepad++ 高级替换模板：\u \l \U \L \E 与条件替换 (?1yes:no)
+var reCase = rx.compile("(?<word>[a-z]+)(?:_(\d+))?");
+var outCase, cntCase = reCase.replaceAll("hello_42 world", "\u${word}(?2[#\2]:[NONE])", true);
+assert(outCase == "Hello[#42] World[NONE]" && cntCase == 2, "N++ replacement \u + conditional, got: " ++ tostring(outCase));
+
+var outUpper = reCase.replaceAll("hello", "\U$0\E_end", true);
+assert(outUpper == "HELLO_end", "\U..\E uppercase, got: " ++ tostring(outUpper));
+reCase.free();
+
+// 6. Extended 模式转义与反向查找
+assert(rx.unescapeExtended("a\nb\tc\x41\u4E2D") == 'a\nb\tcA中', "unescapeExtended");
+var rePrev = rx.compile("item\d+");
+var mPrev = rePrev.findPrev("item1 item2 item3", 11);
+assert(mPrev != null && mPrev.start == 6, "findPrev found item2 at 6");
+rePrev.free();
+
+io.print("[PASS] test_p0_pcre2_abi (" ++ arch ++ "): UTF-8 + UCP + JIT + ANYCRLF + N++ Replace Template OK");

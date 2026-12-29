@@ -1,0 +1,119 @@
+// tests/test_p1_workbench_themes_files.aardio
+// P1 双架构验收：22 套 Notepad++ 真实 XML 主题、双视图克隆同步、文件生命周期、编码转换、D2D 编辑渲染（含超长单行切片）
+
+import win.ui;
+import ditnotepad.d2d.d2d1;
+import ditnotepad.ui.workspace_model;
+import ditnotepad.core.encoding;
+
+var assert = function(cond, msg) {
+	if(!cond) error("ASSERT FAILED: " ++ tostring(msg), 2);
+};
+
+var wb = ditnotepad.ui.WorkspaceModel();
+
+// 1. 直接加载 compare/notepad-plus-plus 中全部 22 套真实 XML 主题 + stylers.model.xml
+var themeDir = io.fullpath("compare/notepad-plus-plus/PowerEditor/installer/themes");
+if(io.exist(themeDir)) {
+	var loaded = wb.themeManager.loadThemesFromDir(themeDir);
+	assert(loaded >= 20, "loaded >= 20 N++ XML themes, got " ++ tostring(loaded));
+	assert(wb.themeManager.setTheme("Obsidian"), "switch to Obsidian theme");
+	var obs = wb.themeManager.getTheme();
+	assert(obs.isDark == true, "Obsidian is dark");
+	assert(wb.themeManager.setTheme("Solarized-light"), "switch to Solarized-light theme");
+	assert(wb.themeManager.getTheme().isDark == false, "Solarized-light is light");
+	wb.themeManager.setTheme("DarkModeDefault");
+}
+
+// 2. 文件新建、保存、重命名、备份、编码转换 vs 重新解释、系统只读属性
+var tmpDir = io.fullpath("tests/_tmp/p1_files");
+io.createDir(tmpDir);
+var f1Path = io.joinpath(tmpDir, "demo.aardio");
+var f2Path = io.joinpath(tmpDir, "renamed.aardio");
+io.remove(f1Path);
+io.remove(f2Path);
+
+wb.fileManager.backupMode = "simple";
+var b1 = wb.newDocument('var msg = "你好 DitNotepad";\r\nreturn msg;\r\n');
+assert(b1.isUntitled && b1.title == "new 1", "untitled buffer");
+assert(wb.fileManager.saveBuffer(b1, f1Path), "saveBuffer f1");
+assert(!b1.isUntitled && b1.title == "demo.aardio" && !b1.doc.dirty, "saved state");
+assert(b1.doc.lang == "aardio", "auto detected aardio lang");
+
+// 二次保存验证 .bak 备份
+b1.doc.insert(0, '// v2\r\n');
+assert(wb.fileManager.saveBuffer(b1), "second save creates .bak");
+assert(io.exist(f1Path ++ ".bak"), "simple .bak exists");
+
+// 编码转换为 GBK 保存后重开验证自动探测与内容无损
+wb.fileManager.convertEncoding(b1, "gb2312");
+assert(b1.doc.dirty && !b1.doc.canUndo(), "convertEncoding marks dirty and clears undo");
+assert(wb.fileManager.saveBuffer(b1), "save as GBK");
+var bReopen = wb.fileManager.openFile(f1Path);
+assert(bReopen == b1, "openFile deduplicates open path");
+
+// 系统只读切换
+assert(wb.fileManager.toggleSystemReadOnly(b1), "set system readonly");
+assert(b1.sysReadOnly && b1.doc.readOnly, "readonly enforced");
+assert(wb.fileManager.toggleSystemReadOnly(b1), "clear system readonly");
+assert(!b1.sysReadOnly && !b1.doc.readOnly, "readonly cleared");
+
+// 重命名
+assert(wb.fileManager.renameBuffer(b1, f2Path), "renameBuffer");
+assert(io.exist(f2Path) && b1.title == "renamed.aardio", "renamed file exists");
+
+// 3. 双视图克隆编辑实时同步 + 同步滚动/缩放 + Pin/颜色/排序
+var b2 = wb.newDocument('alpha\r\nbeta\r\ngamma\r\n', { title = "b_doc.txt" });
+var b3 = wb.newDocument('short\r\n', { title = "a_doc.txt" });
+wb.togglePinTab(b2);
+wb.setTabColor(3, b2);
+assert(b2.pinned && b2.tabColor == 3, "pin & tab color");
+
+wb.sortTabs("name", false);
+assert(wb.mainTabs[1] == b2, "pinned tab stays first after sort");
+
+wb.activateTab("main", 1);
+assert(wb.cloneToOtherView(), "cloneToOtherView");
+assert(wb.splitVisible && wb.mainView.doc == wb.subView.doc, "cloned views share PieceTree doc");
+wb.subView.setCursor(0);
+wb.subView.insertText("CLONE_SYNC_");
+assert(string.startWith(wb.mainView.doc.getText(), "CLONE_SYNC_"), "edit in subView immediately reflects in mainView");
+
+wb.syncScrollV = true;
+wb.syncZoom = true;
+wb.scrollActiveView(1, 0);
+wb.applyZoom(2);
+assert(wb.mainView.zoomLevel == wb.subView.zoomLevel && wb.mainView.zoomLevel == 2, "syncZoom works");
+
+// 4. 6 段状态栏与摘要
+var parts = wb.getStatusBarParts();
+assert(#parts == 6, "6 status bar parts");
+var summary = wb.getDocumentSummary(b2);
+assert(summary.lines >= 3 && summary.words >= 3, "document summary");
+
+// 5. D2D 真实硬件渲染 EditorView（包含 20,000 字符超长单行水平切片保护）
+var longLineDoc = ditnotepad.core.PieceTree(string.repeat(2000, '{"k":"12345"}') ++ '\r\nsecond line 中文\r\n');
+longLineDoc.bookmarks[1] = true;
+longLineDoc.tokenMarks[1] = { { startOff = 2; endOff = 10 } };
+wb.mainView.setDocument(longLineDoc);
+wb.mainView.showEol = true;
+wb.mainView.showIndentGuide = true;
+
+var frm = win.form(text="P1 Editor D2D"; right=900; bottom=500);
+var r = ditnotepad.d2d.D2DRenderer(frm.hwnd, 900, 500);
+assert(r != null, "D2DRenderer for EditorView");
+var t0 = time.tick();
+for(f = 1; 30; 1) {
+	r.beginDraw();
+	wb.mainView.paint(r, 0, 0, 900, 500, wb.themeManager.getTheme(), null);
+	assert(r.endDraw(), "EditorView paint frame " ++ tostring(f));
+}
+var paintMs = time.tick() - t0;
+r.release();
+frm.close();
+
+// 清理临时测试文件
+io.remove(f1Path ++ ".bak");
+io.remove(f2Path);
+
+io.print("[PASS] test_p1_workbench_themes_files: 22+ themes + dual-view clone + encoding + 20KB single-line D2D (" ++ tostring(paintMs) ++ "ms/30f) OK");

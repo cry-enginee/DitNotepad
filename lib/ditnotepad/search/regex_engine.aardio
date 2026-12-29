@@ -1,0 +1,446 @@
+// lib/ditnotepad/search/regex_engine.aardio
+// 双架构（Win64 / Win32 x86）PCRE2-8 FFI 引擎（UTF-8 + UCP + JIT + ANYCRLF）
+// 同时支持 Normal / Extended / Regex 三模式与 Notepad++ 高级替换模板（\u/\l/\U/\L/\E 与 (?1yes:no)）
+
+namespace ditnotepad.search;
+
+var _raw = ..raw;
+var _string = ..string;
+var _table = ..table;
+var _math = ..math;
+var _ptrSize = _raw.sizeof("pointer");
+var _is64 = (_ptrSize == 8);
+
+// PCRE2 常量（与 pcre2.h 10.44 严格对齐，用局部变量供 class 词法闭包安全捕获）
+var _PCRE2_CASELESS         = 0x00000008;
+var _PCRE2_DOTALL           = 0x00000020;
+var _PCRE2_MULTILINE        = 0x00000400;
+var _PCRE2_UTF              = 0x00080000;
+var _PCRE2_UCP              = 0x00020000;
+var _PCRE2_JIT_COMPLETE     = 0x00000001;
+var _PCRE2_NOTEMPTY_ATSTART = 0x00000008;
+var _PCRE2_CONFIG_JIT       = 1;
+
+PCRE2_CASELESS         = _PCRE2_CASELESS;
+PCRE2_DOTALL           = _PCRE2_DOTALL;
+PCRE2_MULTILINE        = _PCRE2_MULTILINE;
+PCRE2_UTF              = _PCRE2_UTF;
+PCRE2_UCP              = _PCRE2_UCP;
+PCRE2_JIT_COMPLETE     = _PCRE2_JIT_COMPLETE;
+PCRE2_NOTEMPTY_ATSTART = _PCRE2_NOTEMPTY_ATSTART;
+PCRE2_CONFIG_JIT       = _PCRE2_CONFIG_JIT;
+
+var _dll = null;
+var _dllPath = null;
+var _apiCompile = null;
+var _apiJitCompile = null;
+var _apiMatch = null;
+var _apiMDataCreate = null;
+var _apiGetOvec = null;
+var _apiGetOvecCnt = null;
+var _apiMDataFree = null;
+var _apiCodeFree = null;
+var _apiSubNumFromName = null;
+var _apiGetErrMsg = null;
+var _apiConfig = null;
+
+var _resolveDllPath = function() {
+	var arch = _is64 ? "x64" : "x86";
+	var exeDir = ..io._exepath ? (..io.splitpath(..io._exepath).dir || ".") : ".";
+	var candidates = {
+		..io.fullpath("assets/native/" ++ arch ++ "/pcre2-8.dll");
+		..io.joinpath(exeDir, "assets/native/" ++ arch ++ "/pcre2-8.dll");
+		..io.joinpath(exeDir, "../assets/native/" ++ arch ++ "/pcre2-8.dll");
+		..io.joinpath(exeDir, "pcre2-8.dll");
+	};
+	for(i = 1; #candidates; 1) {
+		var p = candidates[i];
+		if(p && ..io.exist(p)) return p;
+	}
+	return null;
+};
+
+var _ensureLoaded = function() {
+	if(_dll) return true;
+	var p = _resolveDllPath();
+	if(!p) return false, "pcre2-8.dll not found for " ++ (_is64 ? "x64" : "x86");
+	// MinGW/Zig 编译的 Windows DLL 默认导出 cdecl，x86 下必须显式指定 cdecl 保栈平衡
+	var dll = _raw.loadDll(p, , "cdecl");
+	if(!dll) return false, "Failed to load " ++ p;
+	_dll = dll;
+	_dllPath = p;
+	_apiCompile        = dll.api("pcre2_compile_8", "pointer(string pat, addr len, INT opts, int& errCode, addr& errOff, pointer ctx)", "cdecl");
+	_apiJitCompile     = dll.api("pcre2_jit_compile_8", "int(pointer code, INT opts)", "cdecl");
+	_apiMatch          = dll.api("pcre2_match_8", "int(pointer code, string subj, addr len, addr startOff, INT opts, pointer mdata, pointer mctx)", "cdecl");
+	_apiMDataCreate    = dll.api("pcre2_match_data_create_from_pattern_8", "pointer(pointer code, pointer gctx)", "cdecl");
+	_apiGetOvec        = dll.api("pcre2_get_ovector_pointer_8", "pointer(pointer mdata)", "cdecl");
+	_apiGetOvecCnt     = dll.api("pcre2_get_ovector_count_8", "INT(pointer mdata)", "cdecl");
+	_apiMDataFree      = dll.api("pcre2_match_data_free_8", "void(pointer mdata)", "cdecl");
+	_apiCodeFree       = dll.api("pcre2_code_free_8", "void(pointer code)", "cdecl");
+	_apiSubNumFromName = dll.api("pcre2_substring_number_from_name_8", "int(pointer code, string name)", "cdecl");
+	_apiGetErrMsg      = dll.api("pcre2_get_error_message_8", "int(int errCode, pointer buf, addr bufLen)", "cdecl");
+	_apiConfig         = dll.api("pcre2_config_8", "int(INT what, INT& where)", "cdecl");
+	return true;
+};
+
+isPcre2Available = function() {
+	var ok = _ensureLoaded();
+	return ok ? true : false;
+};
+
+isJitSupported = function() {
+	if(!_ensureLoaded() || !_apiConfig) return false;
+	var rc, val = _apiConfig(_PCRE2_CONFIG_JIT, 0);
+	return (rc >= 0 && val == 1);
+};
+
+var _getErrorMessage = function(errCode) {
+	if(!_ensureLoaded() || !_apiGetErrMsg) return "PCRE2 error " ++ tostring(errCode);
+	var buf = _raw.buffer(256);
+	var n = _apiGetErrMsg(errCode, buf, 256);
+	if(n > 0) return _raw.tostring(buf, 1, n);
+	return "PCRE2 error " ++ tostring(errCode);
+};
+getErrorMessage = _getErrorMessage;
+
+// Notepad++ Extended 模式转义解码（\n, \r, \t, \0, \\, \xHH, \uHHHH）
+var _unescapeExtended = function(s) {
+	if(!s || #s == 0) return "";
+	var out = {};
+	var n = #s;
+	var i = 1;
+	while(i <= n) {
+		var b = s[i];
+		if(b == 92/*\*/ && i < n) {
+			var nxt = s[i + 1];
+			if(nxt == 'n'#) { _table.push(out, '\n'); i += 2; continue; }
+			if(nxt == 'r'#) { _table.push(out, '\r'); i += 2; continue; }
+			if(nxt == 't'#) { _table.push(out, '\t'); i += 2; continue; }
+			if(nxt == '0'#) { _table.push(out, '\x00'); i += 2; continue; }
+			if(nxt == 92)   { _table.push(out, '\\'); i += 2; continue; }
+			if(nxt == 'x'# && i + 3 <= n) {
+				var hv = ..tonumber(_string.slice(s, i + 2, i + 3), 16);
+				if(hv !== null) { _table.push(out, _string.pack(hv)); i += 4; continue; }
+			}
+			if(nxt == 'u'# && i + 5 <= n) {
+				var uv = ..tonumber(_string.slice(s, i + 2, i + 5), 16);
+				if(uv !== null) {
+					if(uv < 0x80) _table.push(out, _string.pack(uv));
+					elseif(uv < 0x800) _table.push(out, _string.pack(0xC0 | (uv >> 6), 0x80 | (uv & 0x3F)));
+					else _table.push(out, _string.pack(0xE0 | (uv >> 12), 0x80 | ((uv >> 6) & 0x3F), 0x80 | (uv & 0x3F)));
+					i += 6; continue;
+				}
+			}
+		}
+		_table.push(out, _string.slice(s, i, i));
+		i += 1;
+	}
+	return _string.join(out);
+};
+unescapeExtended = _unescapeExtended;
+
+// 转义正则元字符（供 Normal 模式封装为全词/忽略大小写搜索或 PCRE2 使用）
+var _escapeRegex = function(s) {
+	if(!s) return "";
+	var out = {};
+	var n = #s;
+	for(i = 1; n; 1) {
+		var b = s[i];
+		if(b == 92 || b == '^'# || b == '$'# || b == '.'# || b == '|'# || b == '?'# || b == '*'# ||
+		   b == '+'# || b == '('# || b == ')'# || b == '['# || b == ']'# || b == '{'# || b == '}'#) {
+			_table.push(out, '\\');
+		}
+		_table.push(out, _string.slice(s, i, i));
+	}
+	return _string.join(out);
+};
+escapeRegex = _escapeRegex;
+
+// 读取 ovector 中第 idx(0-based) 对 (start, end)
+var _readOvecPair = function(pOvec, idx, maxLen) {
+	var base = ..tonumber(pOvec) + idx * 2 * _ptrSize;
+	var st = _raw.convert(..topointer(base), { addr s; addr e });
+	var unset = _is64 ? 0xFFFFFFFFFFFFFFFF : 0xFFFFFFFF;
+	if(st.s == unset || st.e == unset || st.s < 0 || st.e < 0) return -1, -1;
+	if(maxLen !== null && (st.s > maxLen || st.e > maxLen)) return -1, -1;
+	return st.s, st.e;
+};
+
+// Notepad++ 高级替换模板求值器（支持 $0/$&/$1..$99/\1..\9/${name}/\n\r\t/\u/\l/\U...\E/\L...\E/(?1yes:no)）
+var _formatReplacement;
+_formatReplacement = function(tpl, text, matchObj, compiledRe) {
+	if(!tpl || #tpl == 0) return "";
+	var out = {};
+	var n = #tpl;
+	var i = 1;
+	var caseMode = 0; // 0=none, 1=upperAll(\U), -1=lowerAll(\L)
+	var nextSingle = 0; // 1=upperNext(\u), -1=lowerNext(\l)
+
+	var applyCase = function(chunk) {
+		if(!chunk || #chunk == 0) return "";
+		var res = chunk;
+		if(caseMode == 1) res = _string.upper(res);
+		elseif(caseMode == -1) res = _string.lower(res);
+		if(nextSingle != 0 && #res > 0) {
+			var first = _string.slice(res, 1, 1);
+			var rest = (#res > 1) ? _string.slice(res, 2) : "";
+			if(nextSingle == 1) first = _string.upper(first);
+			else first = _string.lower(first);
+			res = first ++ rest;
+			nextSingle = 0;
+		}
+		return res;
+	};
+
+	var getGroup = function(gidx) {
+		if(!matchObj || !matchObj.groups) return "", false;
+		var g = matchObj.groups[gidx];
+		if(!g || g.start < 0) return "", false;
+		if(g.end <= g.start) return "", true;
+		return _string.slice(text, g.start + 1, g.end), true;
+	};
+
+	while(i <= n) {
+		var b = tpl[i];
+		if(b == 92/*\*/ && i < n) {
+			var nxt = tpl[i + 1];
+			if(nxt == 'n'#) { _table.push(out, '\n'); i += 2; continue; }
+			if(nxt == 'r'#) { _table.push(out, '\r'); i += 2; continue; }
+			if(nxt == 't'#) { _table.push(out, '\t'); i += 2; continue; }
+			if(nxt == '0'#) { _table.push(out, '\x00'); i += 2; continue; }
+			if(nxt == 'U'#) { caseMode = 1; i += 2; continue; }
+			if(nxt == 'L'#) { caseMode = -1; i += 2; continue; }
+			if(nxt == 'E'#) { caseMode = 0; nextSingle = 0; i += 2; continue; }
+			if(nxt == 'u'#) { nextSingle = 1; i += 2; continue; }
+			if(nxt == 'l'#) { nextSingle = -1; i += 2; continue; }
+			if(nxt >= '1'# && nxt <= '9'#) {
+				var g = nxt - '0'#;
+				var val = getGroup(g);
+				_table.push(out, applyCase(val));
+				i += 2; continue;
+			}
+			_table.push(out, applyCase(_string.slice(tpl, i + 1, i + 1)));
+			i += 2; continue;
+		}
+		if(b == '$'# && i < n) {
+			var nxt = tpl[i + 1];
+			if(nxt == '$'#) { _table.push(out, '$'); i += 2; continue; }
+			if(nxt == '&'# || nxt == '0'#) {
+				var val = getGroup(0);
+				_table.push(out, applyCase(val));
+				i += 2; continue;
+			}
+			if(nxt == '{'#) {
+				var closePos = _string.indexOf(tpl, "}", i + 2);
+				if(closePos) {
+					var key = _string.slice(tpl, i + 2, closePos - 1);
+					var num = ..tonumber(key);
+					if(num === null && compiledRe && compiledRe.groupNumber) {
+						num = compiledRe.groupNumber(key);
+					}
+					if(num !== null && num >= 0) {
+						var val = getGroup(num);
+						_table.push(out, applyCase(val));
+					}
+					i = closePos + 1;
+					continue;
+				}
+			}
+			if(nxt >= '1'# && nxt <= '9'#) {
+				var j = i + 1;
+				while(j <= n && tpl[j] >= '0'# && tpl[j] <= '9'# && (j - i) <= 2) j += 1;
+				var g = ..tonumber(_string.slice(tpl, i + 1, j - 1));
+				var val = getGroup(g);
+				_table.push(out, applyCase(val));
+				i = j; continue;
+			}
+		}
+		// Boost.Regex / Notepad++ 条件替换：(?1yes:no) 或 (?1yes)
+		if(b == '('# && i + 2 <= n && tpl[i + 1] == '?'# && tpl[i + 2] >= '0'# && tpl[i + 2] <= '9'#) {
+			var j = i + 2;
+			while(j <= n && tpl[j] >= '0'# && tpl[j] <= '9'#) j += 1;
+			var gNum = ..tonumber(_string.slice(tpl, i + 2, j - 1));
+			// 查找匹配的 ')' 和顶层 ':'
+			var depth = 1;
+			var colonPos = null;
+			var closePos = null;
+			var k = j;
+			while(k <= n && depth > 0) {
+				if(tpl[k] == 92 && k < n) { k += 2; continue; }
+				if(tpl[k] == '('#) depth += 1;
+				elseif(tpl[k] == ')'#) {
+					depth -= 1;
+					if(depth == 0) { closePos = k; break; }
+				} elseif(tpl[k] == ':'# && depth == 1 && !colonPos) {
+					colonPos = k;
+				}
+				k += 1;
+			}
+			if(closePos) {
+				var _, matched = getGroup(gNum);
+				var branch = "";
+				if(matched) {
+					var bEnd = colonPos ? (colonPos - 1) : (closePos - 1);
+					if(bEnd >= j) branch = _string.slice(tpl, j, bEnd);
+				} elseif(colonPos && closePos - 1 >= colonPos + 1) {
+					branch = _string.slice(tpl, colonPos + 1, closePos - 1);
+				}
+				if(#branch > 0) {
+					_table.push(out, _formatReplacement(branch, text, matchObj, compiledRe));
+				}
+				i = closePos + 1;
+				continue;
+			}
+		}
+		_table.push(out, applyCase(_string.slice(tpl, i, i)));
+		i += 1;
+	}
+	return _string.join(out);
+};
+formatReplacement = _formatReplacement;
+
+class CompiledRegex {
+	ctor(pattern, opts) {
+		opts = opts || {};
+		var ok, err = _ensureLoaded();
+		if(!ok) return null, err;
+
+		var flags = _PCRE2_UTF | _PCRE2_UCP | _PCRE2_MULTILINE;
+		if(opts.ignoreCase) flags = flags | _PCRE2_CASELESS;
+		if(opts.dotAll) flags = flags | _PCRE2_DOTALL;
+
+		var pat = pattern || "";
+		if(opts.mode == "normal") {
+			pat = _escapeRegex(pat);
+		} elseif(opts.mode == "extended") {
+			pat = _escapeRegex(_unescapeExtended(pat));
+		}
+		if(opts.wholeWord) {
+			pat = "\b(?:" ++ pat ++ ")\b";
+		}
+
+		var code, errCode, errOff = _apiCompile(pat, #pat, flags, 0, 0, null);
+		if(!code) {
+			return null, _getErrorMessage(errCode) ++ " (offset " ++ tostring(errOff) ++ ")";
+		}
+		this.code = code;
+		this.pattern = pat;
+		this.jitEnabled = false;
+		if(opts.jit !== false) {
+			var jrc = _apiJitCompile(code, _PCRE2_JIT_COMPLETE);
+			this.jitEnabled = (jrc == 0);
+		}
+		this.mdata = _apiMDataCreate(code, null);
+		if(!this.mdata) {
+			_apiCodeFree(code);
+			this.code = null;
+			return null, "pcre2_match_data_create failed";
+		}
+	};
+
+	groupNumber = function(name) {
+		if(!this.code || !name) return null;
+		var n = _apiSubNumFromName(this.code, name);
+		return (n > 0) ? n : null;
+	};
+
+	// 从 0-based startOff 开始前向匹配，返回 { start, end, groups = { [0]={start,end}, [1]=... } } 或 null
+	exec = function(text, startOff, extraOpts) {
+		if(!this.code || !this.mdata) return null;
+		text = text || "";
+		startOff = startOff || 0;
+		if(startOff > #text) return null;
+
+		var rc = _apiMatch(this.code, text, #text, startOff, extraOpts || 0, this.mdata, null);
+		if(rc < 0) return null;
+
+		var pOvec = _apiGetOvec(this.mdata);
+		var ovecCnt = _apiGetOvecCnt(this.mdata);
+		var groups = {};
+		var limit = (rc == 0) ? ovecCnt : rc;
+		for(i = 0; limit - 1; 1) {
+			var s, e = _readOvecPair(pOvec, i, #text);
+			groups[i] = { start = s; end = e };
+		}
+		return {
+			start = groups[0].start;
+			end = groups[0].end;
+			groups = groups;
+		};
+	};
+
+	// 返回全部不重叠匹配列表（安全处理零宽匹配与 \r\n 整对步进，支持可选截止偏移 maxEndOff）
+	findAll = function(text, maxMatches, stopAtStart) {
+		text = text || "";
+		var tlen = #text;
+		var results = {};
+		var pos = 0;
+		var extra = 0;
+		while(pos <= tlen) {
+			if(stopAtStart !== null && pos >= stopAtStart) break;
+			var m = this.exec(text, pos, extra);
+			if(!m) {
+				if(extra != 0 && pos < tlen) {
+					var b = text[pos + 1];
+					var step = 1;
+					if(b == 13/*\r*/ && pos + 1 < tlen && text[pos + 2] == 10/*\n*/) step = 2;
+					elseif(b >= 0xF0) step = 4;
+					elseif(b >= 0xE0) step = 3;
+					elseif(b >= 0xC0) step = 2;
+					pos = _math.min(tlen, pos + step);
+					extra = 0;
+					continue;
+				}
+				break;
+			}
+			if(stopAtStart !== null && m.start >= stopAtStart) break;
+			_table.push(results, m);
+			if(maxMatches && #results >= maxMatches) break;
+			if(m.end == m.start) {
+				pos = m.end;
+				extra = _PCRE2_NOTEMPTY_ATSTART;
+			} else {
+				pos = m.end;
+				extra = 0;
+			}
+		}
+		return results;
+	};
+
+	// P1-9 修复：反向查找在 beforeOff 处立即截断，不扫尾后全文
+	findPrev = function(text, beforeOff) {
+		var all = this.findAll(text, null, beforeOff);
+		return (#all > 0) ? all[#all] : null;
+	};
+
+	// 全量替换，返回 newText, replaceCount
+	replaceAll = function(text, replacement, isRegexMode) {
+		text = text || "";
+		var matches = this.findAll(text);
+		if(#matches == 0) return text, 0;
+		var out = {};
+		var lastEnd = 0;
+		for(i = 1; #matches; 1) {
+			var m = matches[i];
+			if(m.start > lastEnd) {
+				_table.push(out, _string.slice(text, lastEnd + 1, m.start));
+			}
+			var rep = isRegexMode ? _formatReplacement(replacement, text, m, this) : replacement;
+			if(#rep > 0) _table.push(out, rep);
+			lastEnd = m.end;
+		}
+		if(lastEnd < #text) {
+			_table.push(out, _string.slice(text, lastEnd + 1));
+		}
+		return _string.join(out), #matches;
+	};
+
+	free = function() {
+		if(this.mdata) { _apiMDataFree(this.mdata); this.mdata = null; }
+		if(this.code)  { _apiCodeFree(this.code);  this.code = null; }
+	};
+}
+
+compile = function(pattern, opts) {
+	return CompiledRegex(pattern, opts);
+};

@@ -1,0 +1,6 @@
+compare/
+dist/
+tests/_tmp/
+*.tmp
+*.bak
+.DS_Store

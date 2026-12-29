@@ -1,0 +1,669 @@
+// lib/ditnotepad/core/piece_tree.aardio
+// 分块 Piece Table / Piece Tree 文本引擎 + 行索引 + O(1) 增量事务 Undo/Redo + 变更历史 + 多视图共享文档
+
+namespace ditnotepad.core;
+
+var _string = ..string;
+var _table = ..table;
+var _math = ..math;
+
+// C 级 string.indexAny 跳跃扫描单个 piece 内的所有换行结束偏移（相对 piece 起点的 0-based 偏移，比逐字节快 50x+）
+var _buildPieceLineOffsets = function(buf, start1, byteLen) {
+	var nl = {};
+	if(!byteLen || byteLen <= 0) return nl, false;
+	var end1 = start1 + byteLen - 1;
+	var pos = start1;
+	var endsWithCR = false;
+	while(pos <= end1) {
+		var hit = _string.indexAny(buf, '\r\n', pos);
+		if(!hit || hit > end1) break;
+		var b = buf[hit];
+		if(b == 13/*\r*/) {
+			if(hit < end1 && buf[hit + 1] == 10/*\n*/) {
+				_table.push(nl, (hit + 1) - start1 + 1);
+				pos = hit + 2;
+			} else {
+				_table.push(nl, hit - start1 + 1);
+				if(hit == end1) endsWithCR = true;
+				pos = hit + 1;
+			}
+		} else {
+			_table.push(nl, hit - start1 + 1);
+			pos = hit + 1;
+		}
+	}
+	return nl, endsWithCR;
+};
+
+var _makePiece = function(buffers, bufIdx, start1, len) {
+	var nl, endsCR = _buildPieceLineOffsets(buffers[bufIdx], start1, len);
+	return {
+		bufIdx = bufIdx;
+		start = start1;
+		len = len;
+		nl = nl;
+		endsCR = endsCR;
+	};
+};
+
+var _nextPieceTreeId = 1;
+
+var _splitPieceObj = function(buffers, p, cutLen) {
+	var buf = buffers[p.bufIdx];
+	if(!p.nl) {
+		p.nl, p.endsCR = _buildPieceLineOffsets(buf, p.start, p.len);
+	}
+	var leftNl = {};
+	var rightNl = {};
+	var pnl = p.nl;
+	for(k = 1; #pnl; 1) {
+		var v = pnl[k];
+		if(v <= cutLen) _table.push(leftNl, v);
+		else _table.push(rightNl, v - cutLen);
+	}
+	var leftEndsCR = (cutLen > 0 && buf[p.start + cutLen - 1] == 13);
+	if(leftEndsCR && cutLen < p.len && buf[p.start + cutLen] == 10) {
+		_table.push(leftNl, cutLen);
+	}
+	var leftP = { bufIdx = p.bufIdx; start = p.start; len = cutLen; nl = leftNl; endsCR = leftEndsCR };
+	var rightP = { bufIdx = p.bufIdx; start = p.start + cutLen; len = p.len - cutLen; nl = rightNl; endsCR = p.endsCR };
+	return leftP, rightP;
+};
+
+var _slicePieceSub = function(buffers, p, skipLen, takeLen) {
+	if(takeLen <= 0) return null;
+	if(skipLen == 0 && takeLen == p.len) return p;
+	var cur = p;
+	if(skipLen > 0) {
+		var _, r = _splitPieceObj(buffers, cur, skipLen);
+		cur = r;
+	}
+	if(takeLen < cur.len) {
+		var l, _ = _splitPieceObj(buffers, cur, takeLen);
+		cur = l;
+	}
+	return cur;
+};
+
+var _isPureAscii = function(s) {
+	var n = #s;
+	for(i = 1; n; 1) {
+		if(s[i] >= 0x80) return false;
+	}
+	return true;
+};
+
+// UTF-8 字符位置(1-based) <-> 字节偏移(0-based within line) 辅助
+utf8CharLen = function(s) {
+	if(!s || #s == 0) return 0;
+	if(_isPureAscii(s)) return #s;
+	var cnt = 0;
+	var n = #s;
+	var i = 1;
+	while(i <= n) {
+		var b = s[i];
+		if(b < 0x80) i += 1;
+		elseif(b < 0xE0) i += 2;
+		elseif(b < 0xF0) i += 3;
+		else i += 4;
+		cnt += 1;
+	}
+	return cnt;
+};
+
+var _utf8CharToByte = function(s, charCol0) {
+	if(!s || charCol0 <= 0) return 0;
+	if(_isPureAscii(s)) return _math.min(charCol0, #s);
+	var n = #s;
+	var i = 1;
+	var c = 0;
+	while(i <= n && c < charCol0) {
+		var b = s[i];
+		if(b < 0x80) i += 1;
+		elseif(b < 0xE0) i += 2;
+		elseif(b < 0xF0) i += 3;
+		else i += 4;
+		c += 1;
+	}
+	return _math.min(i - 1, n);
+};
+utf8CharToByte = _utf8CharToByte;
+
+var _utf8ByteToChar = function(s, byteCol0) {
+	if(!s || byteCol0 <= 0) return 0;
+	if(_isPureAscii(s)) return _math.min(byteCol0, #s);
+	var n = _math.min(#s, byteCol0);
+	var i = 1;
+	var c = 0;
+	while(i <= n) {
+		var b = s[i];
+		if(b < 0x80) i += 1;
+		elseif(b < 0xE0) i += 2;
+		elseif(b < 0xF0) i += 3;
+		else i += 4;
+		c += 1;
+	}
+	return c;
+};
+utf8ByteToChar = _utf8ByteToChar;
+
+// 剥离行尾 \r\n / \n / \r
+var _stripEol = function(s) {
+	if(!s || #s == 0) return "";
+	var n = #s;
+	if(s[n] == 10) {
+		n -= 1;
+		if(n >= 1 && s[n] == 13) n -= 1;
+	} elseif(s[n] == 13) {
+		n -= 1;
+	}
+	if(n <= 0) return "";
+	return _string.slice(s, 1, n);
+};
+stripEol = _stripEol;
+
+class PieceTree {
+	ctor(initialText, opts) {
+		opts = opts || {};
+		this.id = _nextPieceTreeId;
+		_nextPieceTreeId += 1;
+		this.buffers = { "" };
+		this.pieces = {};
+		this.totalLen = 0;
+		this.version = 0;
+		this.savedVersion = 0;
+		this.savePointUndoLen = 0;
+		this.dirty = false;
+		this.eol = opts.eol || '\r\n';
+		this.encoding = opts.encoding || "utf8";
+		this.readOnly = opts.readOnly ? true : false;
+		this.filePath = opts.filePath || "";
+		this.lang = opts.lang || "plain";
+		this.isLargeFile = false;
+
+		this.undoStack = {};
+		this.redoStack = {};
+		this.maxUndo = 2000;
+		this.txDepth = 0;
+		this.txOps = null;
+
+		// 行索引缓存（按需重建；aardio 中 _ 开头字段为只读，可变字段使用普通命名）
+		this.lineIndexDirty = true;
+		this.lineStarts = { 0 };
+		this.lineCountCache = 1;
+
+		// 变更历史：lineNum(1-based) -> 1 (modified unsaved) | 2 (modified saved)
+		this.changeHistory = {};
+		// 书签：lineNum(1-based) -> true
+		this.bookmarks = {};
+		// 5 色样式标记 & Find Mark：styleId(0..5) -> array of { startOff, endOff }
+		this.tokenMarks = {};
+		// 手动隐藏行区间：{ startLine, endLine }
+		this.hiddenRanges = {};
+		// 订阅视图（用于多视图/克隆文档通知）
+		this.listeners = {};
+
+		// ctor 执行时 class 方法尚未挂载，直接初始化原始文本片段
+		var initTxt = initialText || "";
+		this.buffers = { initTxt };
+		this.pieces = {};
+		this.totalLen = #initTxt;
+		if(this.totalLen > 0) {
+			_table.push(this.pieces, _makePiece(this.buffers, 1, 1, this.totalLen));
+		}
+		this.version = 1;
+		this.savedVersion = 1;
+		this.dirty = false;
+	};
+
+	addListener = function(fn) {
+		if(fn) _table.push(this.listeners, fn);
+	};
+
+	notify = function(ev) {
+		for(i = 1; #this.listeners; 1) {
+			var fn = this.listeners[i];
+			if(fn) fn(this, ev);
+		}
+	};
+
+	invalidateIndex = function() {
+		this.lineIndexDirty = true;
+	};
+
+	// 若 piece 数量超过阈值（例如 512 块），进行后台合并压缩以保持查询 O(1)/O(log N) 极速
+	maybeCompact = function() {
+		if(#this.pieces < 512) return;
+		var full = this.getText();
+		this.buffers = { full };
+		this.pieces = {};
+		if(#full > 0) {
+			_table.push(this.pieces, _makePiece(this.buffers, 1, 1, #full));
+		}
+		this.invalidateIndex();
+	};
+
+	loadText = function(text, resetHistory) {
+		text = text || "";
+		this.buffers = { text };
+		this.pieces = {};
+		this.totalLen = #text;
+		if(this.totalLen > 0) {
+			_table.push(this.pieces, _makePiece(this.buffers, 1, 1, this.totalLen));
+		}
+		this.version += 1;
+		if(resetHistory !== false) {
+			this.savedVersion = this.version;
+			this.savePointUndoLen = 0;
+			this.dirty = false;
+			this.undoStack = {};
+			this.redoStack = {};
+			this.changeHistory = {};
+		} else {
+			this.savePointUndoLen = -1;
+			this.dirty = true;
+		}
+		this.invalidateIndex();
+		this.notify({ kind = "load" });
+	};
+
+	length = function() {
+		return this.totalLen;
+	};
+
+	getText = function() {
+		var np = #this.pieces;
+		if(np == 0) return "";
+		if(np == 1) {
+			var p = this.pieces[1];
+			var buf = this.buffers[p.bufIdx];
+			if(p.start == 1 && p.len == #buf) return buf;
+			return _string.slice(buf, p.start, p.start + p.len - 1);
+		}
+		var parts = {};
+		for(i = 1; np; 1) {
+			var p = this.pieces[i];
+			var buf = this.buffers[p.bufIdx];
+			_table.push(parts, _string.slice(buf, p.start, p.start + p.len - 1));
+		}
+		return _string.join(parts);
+	};
+
+	// 获取 [startOff, endOff)（0-based 字节偏移，endOff 不含）子串
+	slice = function(startOff, endOff) {
+		if(startOff < 0) startOff = 0;
+		if(endOff === null || endOff > this.totalLen) endOff = this.totalLen;
+		if(startOff >= endOff) return "";
+
+		var parts = {};
+		var cur = 0;
+		var np = #this.pieces;
+		for(i = 1; np; 1) {
+			var p = this.pieces[i];
+			var pEnd = cur + p.len;
+			if(pEnd > startOff && cur < endOff) {
+				var sLocal = _math.max(0, startOff - cur);
+				var eLocal = _math.min(p.len, endOff - cur);
+				if(eLocal > sLocal) {
+					var buf = this.buffers[p.bufIdx];
+					_table.push(parts, _string.slice(buf, p.start + sLocal, p.start + eLocal - 1));
+				}
+			}
+			cur = pEnd;
+			if(cur >= endOff) break;
+		}
+		if(#parts == 1) return parts[1];
+		return _string.join(parts);
+	};
+
+	// 基于每个 piece 缓存的 nl 偏移快速组装全局行起始索引（避免重复扫描未改动的 50MB 片段）
+	ensureLineIndex = function() {
+		if(!this.lineIndexDirty) return;
+		var starts = { 0 };
+		var curOff = 0;
+		var prevCR = false;
+		var np = #this.pieces;
+		for(i = 1; np; 1) {
+			var p = this.pieces[i];
+			var buf = this.buffers[p.bufIdx];
+			var nl = p.nl;
+			if(!nl) {
+				nl, p.endsCR = _buildPieceLineOffsets(buf, p.start, p.len);
+				p.nl = nl;
+			}
+			var skipFirst = 0;
+			if(prevCR && p.len > 0 && buf[p.start] == 10/*\n*/) {
+				starts[#starts] = curOff + 1;
+				skipFirst = 1;
+			}
+			var nnl = #nl;
+			for(k = 1 + skipFirst; nnl; 1) {
+				_table.push(starts, curOff + nl[k]);
+			}
+			prevCR = p.endsCR ? true : false;
+			curOff += p.len;
+		}
+		this.lineStarts = starts;
+		this.lineCountCache = #starts;
+		this.lineIndexDirty = false;
+	};
+
+	lineCount = function() {
+		this.ensureLineIndex();
+		return this.lineCountCache;
+	};
+
+	// 返回第 row (1-based) 行的 [startOff, endOff)（含行尾）
+	getLineByteRange = function(row) {
+		this.ensureLineIndex();
+		var lc = this.lineCountCache;
+		if(row < 1) row = 1;
+		if(row > lc) row = lc;
+		var s = this.lineStarts[row];
+		var e = (row < lc) ? this.lineStarts[row + 1] : this.totalLen;
+		return s, e;
+	};
+
+	getLineRaw = function(row) {
+		var s, e = this.getLineByteRange(row);
+		return this.slice(s, e);
+	};
+
+	// 返回第 row (1-based) 行正文（不含行尾）
+	getLine = function(row) {
+		return _stripEol(this.getLineRaw(row));
+	};
+
+	// 0-based 字节偏移 -> (row 1-based, byteCol 0-based)
+	offsetToLineByteCol = function(off) {
+		this.ensureLineIndex();
+		if(off <= 0) return 1, 0;
+		if(off > this.totalLen) off = this.totalLen;
+		var lo = 1;
+		var hi = this.lineCountCache;
+		var starts = this.lineStarts;
+		while(lo < hi) {
+			var mid = _math.floor((lo + hi + 1) / 2);
+			if(starts[mid] <= off) lo = mid;
+			else hi = mid - 1;
+		}
+		return lo, off - starts[lo];
+	};
+
+	offsetToLineCol = function(off) {
+		var row, bcol = this.offsetToLineByteCol(off);
+		var line = this.getLine(row);
+		return row, _utf8ByteToChar(line, bcol);
+	};
+
+	lineColToOffset = function(row, charCol0) {
+		var s, _ = this.getLineByteRange(row);
+		var line = this.getLine(row);
+		var bcol = _utf8CharToByte(line, charCol0 || 0);
+		return s + bcol;
+	};
+
+	// 底层无日志插入
+	rawInsert = function(off, text) {
+		if(!text || #text == 0) return;
+		if(off < 0) off = 0;
+		if(off > this.totalLen) off = this.totalLen;
+
+		var newBufIdx = #this.buffers + 1;
+		this.buffers[newBufIdx] = text;
+		var newPiece = _makePiece(this.buffers, newBufIdx, 1, #text);
+
+		var np = #this.pieces;
+		if(np == 0) {
+			this.pieces = { newPiece };
+			this.totalLen = #text;
+			this.invalidateIndex();
+			return;
+		}
+
+		// 使用共享 _splitPieceObj 保持 nl 与 endsCR 100% 一致
+		var nextPieces = {};
+		var cur = 0;
+		var inserted = false;
+		for(i = 1; np; 1) {
+			var p = this.pieces[i];
+			var pEnd = cur + p.len;
+			if(!inserted && off <= pEnd) {
+				if(off == cur) {
+					_table.push(nextPieces, newPiece);
+					_table.push(nextPieces, p);
+				} elseif(off == pEnd) {
+					_table.push(nextPieces, p);
+					_table.push(nextPieces, newPiece);
+				} else {
+					var lp, rp = _splitPieceObj(this.buffers, p, off - cur);
+					_table.push(nextPieces, lp);
+					_table.push(nextPieces, newPiece);
+					_table.push(nextPieces, rp);
+				}
+				inserted = true;
+			} else {
+				_table.push(nextPieces, p);
+			}
+			cur = pEnd;
+		}
+		if(!inserted) _table.push(nextPieces, newPiece);
+
+		this.pieces = nextPieces;
+		this.totalLen += #text;
+		this.invalidateIndex();
+		this.maybeCompact();
+	};
+
+	// 底层无日志删除，返回被删文本（P0-1 修复：通过 _slicePieceSub 完整维护左右残片的 nl 与 endsCR）
+	rawDelete = function(off, delLen) {
+		if(!delLen || delLen <= 0 || off >= this.totalLen) return "";
+		if(off < 0) {
+			delLen += off;
+			off = 0;
+		}
+		if(off + delLen > this.totalLen) delLen = this.totalLen - off;
+		if(delLen <= 0) return "";
+
+		var endOff = off + delLen;
+		var removed = this.slice(off, endOff);
+		var nextPieces = {};
+		var cur = 0;
+		var np = #this.pieces;
+		for(i = 1; np; 1) {
+			var p = this.pieces[i];
+			var pEnd = cur + p.len;
+			if(pEnd <= off || cur >= endOff) {
+				_table.push(nextPieces, p);
+			} else {
+				if(off > cur) {
+					var lp = _slicePieceSub(this.buffers, p, 0, off - cur);
+					if(lp) _table.push(nextPieces, lp);
+				}
+				if(endOff < pEnd) {
+					var rp = _slicePieceSub(this.buffers, p, endOff - cur, pEnd - endOff);
+					if(rp) _table.push(nextPieces, rp);
+				}
+			}
+			cur = pEnd;
+		}
+		this.pieces = nextPieces;
+		this.totalLen -= delLen;
+		this.invalidateIndex();
+		return removed;
+	};
+
+	recordChangeLines = function(startOff, endOff) {
+		// 对极大文件（>10MB）只在行索引有效时记录修改行，避免每次编辑全文件重扫换行
+		if(this.totalLen > 10 * 1024 * 1024 && this.lineIndexDirty) return;
+		var r1 = this.offsetToLineByteCol(startOff);
+		var r2 = this.offsetToLineByteCol(endOff);
+		var limit = _math.min(r2, r1 + 5000);
+		for(r = r1; limit; 1) {
+			this.changeHistory[r] = 1;
+		}
+	};
+
+	pushUndoOp = function(op) {
+		if(this.txDepth > 0 && this.txOps) {
+			_table.push(this.txOps, op);
+			return;
+		}
+		if(this.savePointUndoLen > #this.undoStack) this.savePointUndoLen = -1;
+		_table.push(this.undoStack, { ops = { op } });
+		if(#this.undoStack > this.maxUndo) {
+			_table.remove(this.undoStack, 1);
+			if(this.savePointUndoLen >= 0) this.savePointUndoLen -= 1;
+		}
+		this.redoStack = {};
+	};
+
+	beginTransaction = function() {
+		if(this.txDepth == 0) this.txOps = {};
+		this.txDepth += 1;
+	};
+
+	endTransaction = function() {
+		if(this.txDepth <= 0) return;
+		this.txDepth -= 1;
+		if(this.txDepth == 0 && this.txOps && #this.txOps > 0) {
+			if(this.savePointUndoLen > #this.undoStack) this.savePointUndoLen = -1;
+			_table.push(this.undoStack, { ops = this.txOps });
+			if(#this.undoStack > this.maxUndo) {
+				_table.remove(this.undoStack, 1);
+				if(this.savePointUndoLen >= 0) this.savePointUndoLen -= 1;
+			}
+			this.redoStack = {};
+			this.txOps = null;
+			this.dirty = (#this.undoStack != this.savePointUndoLen);
+		}
+	};
+
+	insert = function(off, text) {
+		if(this.readOnly || !text || #text == 0) return false;
+		if(off < 0) off = 0;
+		if(off > this.totalLen) off = this.totalLen;
+		this.rawInsert(off, text);
+		this.pushUndoOp({ kind = "ins"; off = off; text = text });
+		this.version += 1;
+		this.dirty = (this.txDepth > 0) ? true : (#this.undoStack != this.savePointUndoLen);
+		this.recordChangeLines(off, off + #text);
+		this.notify({ kind = "edit"; off = off; delta = #text });
+		return true;
+	};
+
+	deleteRange = function(off, delLen) {
+		if(this.readOnly || !delLen || delLen <= 0) return "";
+		var removed = this.rawDelete(off, delLen);
+		if(#removed == 0) return "";
+		this.pushUndoOp({ kind = "del"; off = off; text = removed });
+		this.version += 1;
+		this.dirty = (this.txDepth > 0) ? true : (#this.undoStack != this.savePointUndoLen);
+		this.recordChangeLines(off, off);
+		this.notify({ kind = "edit"; off = off; delta = -#removed });
+		return removed;
+	};
+
+	replaceRange = function(startOff, endOff, newText) {
+		if(this.readOnly) return false;
+		newText = newText || "";
+		if(startOff < 0) startOff = 0;
+		if(endOff > this.totalLen) endOff = this.totalLen;
+		if(endOff < startOff) endOff = startOff;
+		this.beginTransaction();
+		if(endOff > startOff) this.deleteRange(startOff, endOff - startOff);
+		if(#newText > 0) this.insert(startOff, newText);
+		this.endTransaction();
+		return true;
+	};
+
+	undo = function() {
+		if(this.readOnly || #this.undoStack == 0) return false, null;
+		var group = _table.pop(this.undoStack);
+		if(!group || !group.ops) return false, null;
+		var ops = group.ops;
+		var targetOff = null;
+		for(i = #ops; 1; -1) {
+			var op = ops[i];
+			if(op.kind == "ins") {
+				this.rawDelete(op.off, #op.text);
+				targetOff = op.off;
+			} elseif(op.kind == "del") {
+				this.rawInsert(op.off, op.text);
+				targetOff = op.off + #op.text;
+			}
+		}
+		_table.push(this.redoStack, group);
+		this.version += 1;
+		this.dirty = (#this.undoStack != this.savePointUndoLen);
+		this.notify({ kind = "undo" });
+		return true, targetOff;
+	};
+
+	redo = function() {
+		if(this.readOnly || #this.redoStack == 0) return false, null;
+		var group = _table.pop(this.redoStack);
+		if(!group || !group.ops) return false, null;
+		var ops = group.ops;
+		var targetOff = null;
+		for(i = 1; #ops; 1) {
+			var op = ops[i];
+			if(op.kind == "ins") {
+				this.rawInsert(op.off, op.text);
+				targetOff = op.off + #op.text;
+			} elseif(op.kind == "del") {
+				this.rawDelete(op.off, #op.text);
+				targetOff = op.off;
+			}
+		}
+		_table.push(this.undoStack, group);
+		this.version += 1;
+		this.dirty = (#this.undoStack != this.savePointUndoLen);
+		this.notify({ kind = "redo" });
+		return true, targetOff;
+	};
+
+	canUndo = function() { return #this.undoStack > 0; };
+	canRedo = function() { return #this.redoStack > 0; };
+
+	clearUndoHistory = function() {
+		this.undoStack = {};
+		this.redoStack = {};
+		this.savePointUndoLen = -1;
+	};
+
+	markSaved = function() {
+		this.savedVersion = this.version;
+		this.savePointUndoLen = #this.undoStack;
+		this.dirty = false;
+		for(lineNo, st in this.changeHistory) {
+			if(st == 1) this.changeHistory[lineNo] = 2;
+		}
+		this.notify({ kind = "save" });
+	};
+
+	clearChangeHistory = function() {
+		this.changeHistory = {};
+	};
+
+	// 变更历史导航：返回下一个/上一个被修改的行号
+	findNextChangeLine = function(fromLine, backwards) {
+		var rows = {};
+		for(r, st in this.changeHistory) {
+			if(st && st > 0) _table.push(rows, r);
+		}
+		if(#rows == 0) return null;
+		_table.sort(rows);
+		if(!backwards) {
+			for(i = 1; #rows; 1) {
+				if(rows[i] > fromLine) return rows[i];
+			}
+			return rows[1];
+		} else {
+			for(i = #rows; 1; -1) {
+				if(rows[i] < fromLine) return rows[i];
+			}
+			return rows[#rows];
+		}
+	};
+}

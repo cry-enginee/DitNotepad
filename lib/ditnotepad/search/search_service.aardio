@@ -1,0 +1,705 @@
+// lib/ditnotepad/search/search_service.aardio
+// 对标 Notepad++ 完整 Search 子系统：
+// Find / Replace / Mark / 书签 10 项操作 / 5 色 Token 样式 / 10 项 Multi-Select / 字符范围查找 / 高速 Find in Files
+
+import ditnotepad.search.regex_engine;
+import ditnotepad.core.encoding;
+
+namespace ditnotepad.search;
+
+var _string = ..string;
+var _table = ..table;
+var _math = ..math;
+var _rx = ..ditnotepad.search;
+var _enc = ..ditnotepad.core.encoding;
+
+// ============================================================
+// 1. 单文档查找、替换、标记与字符范围查找
+// ============================================================
+findNext = function(doc, query, startOff, opts) {
+	opts = opts || {};
+	if(!doc || !query || #query == 0) return null;
+	var re, err = _rx.compile(query, opts);
+	if(!re) return null, err;
+	var text = doc.getText();
+	var m = opts.backwards ? re.findPrev(text, (startOff !== null) ? startOff : 0) : re.exec(text, (startOff !== null) ? startOff : 0);
+	if(!m && opts.wrapAround) {
+		m = opts.backwards ? re.findPrev(text, #text) : re.exec(text, 0);
+	}
+	re.free();
+	return m;
+};
+
+findPrev = function(doc, query, startOff, opts) {
+	var o = {};
+	if(opts) { for(k, v in opts) o[k] = v; }
+	o.backwards = true;
+	return findNext(doc, query, startOff, o);
+};
+
+// 单步替换当前选区（校验当前选区是否匹配 query，并支持正则 $1/\u/(?1a:b) 与扩展 \n/\t 模板）
+replaceSingle = function(doc, startOff, endOff, query, replacement, opts) {
+	opts = opts || {};
+	if(!doc || doc.readOnly || endOff <= startOff) return false, startOff;
+	var rep = replacement || "";
+	if(opts.mode == "extended") {
+		rep = _rx.unescapeExtended(rep);
+	} elseif(opts.mode == "regex" && query && #query > 0) {
+		var re = _rx.compile(query, opts);
+		if(re) {
+			var text = doc.getText();
+			var m = re.exec(text, startOff);
+			if(m && m.start == startOff && m.end == endOff) {
+				rep = _rx.formatReplacement(rep, text, m, re);
+			}
+			re.free();
+		}
+	}
+	doc.replaceRange(startOff, endOff, rep);
+	return true, startOff + #rep;
+};
+
+countMatches = function(doc, query, opts) {
+	if(!doc || !query || #query == 0) return 0;
+	var re, err = _rx.compile(query, opts || {});
+	if(!re) return 0, err;
+	var all = re.findAll(doc.getText());
+	re.free();
+	return #all;
+};
+
+replaceAllInDoc = function(doc, query, replacement, opts) {
+	opts = opts || {};
+	if(!doc || doc.readOnly || !query || #query == 0) return 0;
+	var re, err = _rx.compile(query, opts);
+	if(!re) return 0, err;
+	var text = doc.getText();
+	var isRe = (opts.mode == "regex" || !opts.mode);
+	var repTpl = (opts.mode == "extended") ? _rx.unescapeExtended(replacement || "") : (replacement || "");
+	var newText, cnt = re.replaceAll(text, repTpl, isRe);
+	re.free();
+	if(cnt > 0) {
+		doc.replaceRange(0, doc.length(), newText);
+	}
+	return cnt;
+};
+
+// Mark All（styleId = 0 为 Find Mark，1..5 为 Token Style 1..5；可选同时加书签）
+markAll = function(doc, query, opts, styleId, bookmarkLines) {
+	opts = opts || {};
+	styleId = styleId || 0;
+	if(!doc || !query || #query == 0) return 0;
+	var re, err = _rx.compile(query, opts);
+	if(!re) return 0, err;
+	var text = doc.getText();
+	var matches = re.findAll(text);
+	re.free();
+
+	var marks = {};
+	for(i = 1; #matches; 1) {
+		var m = matches[i];
+		_table.push(marks, { startOff = m.start; endOff = m.end });
+		if(bookmarkLines) {
+			var row = doc.offsetToLineByteCol(m.start);
+			doc.bookmarks[row] = true;
+		}
+	}
+	doc.tokenMarks[styleId] = marks;
+	return #marks;
+};
+
+clearStyle = function(doc, styleId) {
+	if(!doc) return;
+	if(styleId === null) doc.tokenMarks = {};
+	else doc.tokenMarks[styleId] = null;
+};
+
+jumpStyle = function(doc, styleId, fromOff, backwards) {
+	var marks = doc.tokenMarks[styleId];
+	if(!marks || #marks == 0) return null;
+	if(!backwards) {
+		for(i = 1; #marks; 1) {
+			if(marks[i].startOff > fromOff) return marks[i];
+		}
+		return marks[1];
+	}
+	for(i = #marks; 1; -1) {
+		if(marks[i].startOff < fromOff) return marks[i];
+	}
+	return marks[#marks];
+};
+
+copyStyledText = function(doc, styleId) {
+	var parts = {};
+	if(styleId === null) {
+		for(sid, marks in doc.tokenMarks) {
+			for(i = 1; #marks; 1) {
+				_table.push(parts, doc.slice(marks[i].startOff, marks[i].endOff));
+			}
+		}
+	} else {
+		var marks = doc.tokenMarks[styleId] || {};
+		for(i = 1; #marks; 1) {
+			_table.push(parts, doc.slice(marks[i].startOff, marks[i].endOff));
+		}
+	}
+	return _string.join(parts, doc.eol);
+};
+
+// 按字符范围查找（ASCII / Non-ASCII / 自定义字节范围，对标 FindCharsInRangeDlg）
+findCharInRange = function(doc, fromOff, minByte, maxByte, nonAscii) {
+	var text = doc.getText();
+	var n = #text;
+	var start1 = ((fromOff !== null) ? fromOff : 0) + 1;
+	for(i = start1; n; 1) {
+		var b = text[i];
+		if(nonAscii) {
+			if(b >= 0x80) return i - 1;
+		} else {
+			if(b >= minByte && b <= maxByte) return i - 1;
+		}
+	}
+	return null;
+};
+
+// 返回完整 UTF-8 字符区间 { start, end }，支持循环回绕，彻底避免偏移 0 在 aardio 中被判 falsy
+findCharsInRange = function(doc, fromOff, minByte, maxByte, wrapAround) {
+	if(!doc) return null;
+	var text = doc.getText();
+	var n = #text;
+	if(n == 0) return null;
+	minByte = (minByte !== null) ? minByte : 128;
+	maxByte = (maxByte !== null) ? maxByte : 255;
+	var start0 = (fromOff !== null) ? fromOff : 0;
+	var scanFrom = function(s1, e1) {
+		var i = _math.max(1, s1);
+		while(i <= _math.min(n, e1)) {
+			var b = text[i];
+			var clen = (b >= 0xF0) ? 4 : ((b >= 0xE0) ? 3 : ((b >= 0xC0) ? 2 : 1));
+			if(b >= minByte && b <= maxByte) {
+				var endOff = _math.min(n, (i - 1) + clen);
+				return { start = i - 1; end = endOff };
+			}
+			i += clen;
+		}
+		return null;
+	};
+	var hit = scanFrom(start0 + 1, n);
+	if(!hit && wrapAround !== false && start0 > 0) {
+		hit = scanFrom(1, start0);
+	}
+	return hit;
+};
+
+// ============================================================
+// 2. 10 项书签操作
+// ============================================================
+bookmarkToggle = function(doc, row) {
+	if(doc.bookmarks[row]) { doc.bookmarks[row] = null; return false; }
+	doc.bookmarks[row] = true;
+	return true;
+};
+
+bookmarkClearAll = function(doc) {
+	doc.bookmarks = {};
+};
+
+bookmarkInverse = function(doc) {
+	var lc = doc.lineCount();
+	for(r = 1; lc; 1) {
+		if(doc.bookmarks[r]) doc.bookmarks[r] = null;
+		else doc.bookmarks[r] = true;
+	}
+};
+
+bookmarkNavigate = function(doc, fromRow, backwards) {
+	var rows = {};
+	for(r, v in doc.bookmarks) {
+		if(v) _table.push(rows, r);
+	}
+	if(#rows == 0) return null;
+	_table.sort(rows);
+	if(!backwards) {
+		for(i = 1; #rows; 1) {
+			if(rows[i] > fromRow) return rows[i];
+		}
+		return rows[1];
+	}
+	for(i = #rows; 1; -1) {
+		if(rows[i] < fromRow) return rows[i];
+	}
+	return rows[#rows];
+};
+
+bookmarkCopyLines = function(doc) {
+	var lc = doc.lineCount();
+	var out = {};
+	for(r = 1; lc; 1) {
+		if(doc.bookmarks[r]) _table.push(out, doc.getLine(r));
+	}
+	return _string.join(out, doc.eol);
+};
+
+bookmarkRemoveLines = function(doc, removeUnmarked) {
+	if(doc.readOnly) return 0;
+	var lc = doc.lineCount();
+	var kept = {};
+	var removed = 0;
+	for(r = 1; lc; 1) {
+		var isBm = doc.bookmarks[r] ? true : false;
+		var shouldDel = removeUnmarked ? (!isBm) : isBm;
+		if(shouldDel) removed += 1;
+		else _table.push(kept, doc.getLine(r));
+	}
+	if(removed > 0) {
+		doc.replaceRange(0, doc.length(), _string.join(kept, doc.eol));
+		doc.bookmarks = {};
+	}
+	return removed;
+};
+
+bookmarkCutLines = function(doc) {
+	var copied = bookmarkCopyLines(doc);
+	bookmarkRemoveLines(doc, false);
+	return copied;
+};
+
+bookmarkPasteReplace = function(doc, clipText) {
+	if(doc.readOnly) return 0;
+	var norm = _string.replace(clipText || "", '\r\n', '\n');
+	var replLines = _string.split(norm, '\n');
+	var lc = doc.lineCount();
+	var out = {};
+	var rIdx = 1;
+	var replaced = 0;
+	for(r = 1; lc; 1) {
+		if(doc.bookmarks[r] && rIdx <= #replLines) {
+			_table.push(out, replLines[rIdx]);
+			rIdx += 1;
+			replaced += 1;
+		} else {
+			_table.push(out, doc.getLine(r));
+		}
+	}
+	if(replaced > 0) {
+		doc.replaceRange(0, doc.length(), _string.join(out, doc.eol));
+	}
+	return replaced;
+};
+
+// 统一书签批处理入口（供桌面菜单 CMD.SEARCH_BM_OP_DYN 调度）
+bookmarkLinesOp = function(doc, op, clipText) {
+	if(!doc || !op) return null;
+	if(op == "copy") return bookmarkCopyLines(doc);
+	if(op == "cut") return bookmarkCutLines(doc);
+	if(op == "remove_bookmarked") return bookmarkRemoveLines(doc, false);
+	if(op == "remove_unmarked") return bookmarkRemoveLines(doc, true);
+	if(op == "inverse") { bookmarkInverse(doc); return true; }
+	if(op == "paste") return bookmarkPasteReplace(doc, clipText);
+	if(op == "clear") { bookmarkClearAll(doc); return true; }
+	return null;
+};
+
+// ============================================================
+// 3. 10 项 Multi-Select 操作（多选全部/下一个 × 大小写/全词 + 撤销/跳过）
+// ============================================================
+multiSelectAll = function(view, ignoreCase, wholeWord) {
+	var sel = view.getSelectedText();
+	if(!sel || #sel == 0) return 0;
+	var re = _rx.compile(sel, { mode = "normal"; ignoreCase = ignoreCase; wholeWord = wholeWord });
+	if(!re) return 0;
+	var matches = re.findAll(view.doc.getText());
+	re.free();
+	if(#matches == 0) return 0;
+	view.cursors = {};
+	for(i = 1; #matches; 1) {
+		_table.push(view.cursors, { anchor = matches[i].start; caret = matches[i].end; wantCol = 0 });
+	}
+	return #matches;
+};
+
+// P1-7 修复：仅取最后一个光标的选区，避免多光标 getSelectedText 拼接换行导致第 3 次匹配失败，并去重
+multiSelectNext = function(view, ignoreCase, wholeWord, skipCurrent) {
+	if(!view || !view.cursors || #view.cursors == 0) return false;
+	var lastCur = view.cursors[#view.cursors];
+	var ls = _math.min(lastCur.anchor, lastCur.caret);
+	var le = _math.max(lastCur.anchor, lastCur.caret);
+	if(le <= ls) return false;
+	var sel = view.doc.slice(ls, le);
+	var re = _rx.compile(sel, { mode = "normal"; ignoreCase = ignoreCase; wholeWord = wholeWord });
+	if(!re) return false;
+	var text = view.doc.getText();
+	var m = re.exec(text, le);
+	if(!m) m = re.exec(text, 0);
+	re.free();
+	if(!m) return false;
+	if(skipCurrent && #view.cursors > 0) _table.pop(view.cursors);
+	for(i = 1; #view.cursors; 1) {
+		var c = view.cursors[i];
+		if(_math.min(c.anchor, c.caret) == m.start && _math.max(c.anchor, c.caret) == m.end) return false;
+	}
+	_table.push(view.cursors, { anchor = m.start; caret = m.end; wantCol = 0 });
+	return true;
+};
+
+multiSelectUndoLast = function(view) {
+	if(#view.cursors > 1) {
+		_table.pop(view.cursors);
+		return true;
+	}
+	return false;
+};
+
+// ============================================================
+// 4. 高速 Find in Files / Find in Projects / Find in Finder（支持通配符过滤 + 原始字节预筛）
+// ============================================================
+// P1-2 修复：完整转义 aardio 模式全部特殊字符（含 <>%{}）
+var _globToPattern = function(g) {
+	var out = { "^" };
+	var lg = _string.lower(g || "");
+	for(i = 1; #lg; 1) {
+		var ch = _string.slice(lg, i, i);
+		if(ch == "*") _table.push(out, ".*");
+		elseif(ch == "?") _table.push(out, ".");
+		elseif(_string.indexAny(".+-^$()[]\\<>%{}", ch)) _table.push(out, '\\' ++ ch);
+		else _table.push(out, ch);
+	}
+	_table.push(out, "$");
+	return _string.join(out);
+};
+
+var _matchFilters = function(fileName, filtersStr) {
+	if(!filtersStr || #_string.trim(filtersStr) == 0 || filtersStr == "*.*") return true;
+	var lname = _string.lower(fileName);
+	var toks = _string.split(filtersStr, ";");
+	var hasInc = false;
+	var matchedInc = false;
+	for(i = 1; #toks; 1) {
+		var t = _string.trim(toks[i]);
+		if(#t == 0) continue;
+		if(_string.startWith(t, "!")) {
+			var exc = _string.slice(t, 2);
+			if(_string.match(lname, _globToPattern(exc))) return false;
+		} else {
+			hasInc = true;
+			if(_string.match(lname, _globToPattern(t))) matchedInc = true;
+		}
+	}
+	return hasInc ? matchedInc : true;
+};
+
+// P1-8 修复：按增量方式计算已排序命中的行号与摘录，时间复杂度从 O(N*H) 降至 O(N)
+var _extractLineSnippet = function(text, off) {
+	var n = #text;
+	var p = off + 1;
+	var ls = p;
+	while(ls > 1 && text[ls - 1] != 10 && text[ls - 1] != 13) ls -= 1;
+	var le = p;
+	while(le <= n && text[le] != 10 && text[le] != 13) le += 1;
+	return (le > ls) ? _string.slice(text, ls, _math.min(le - 1, ls + 240)) : "";
+};
+
+var _countLinesDelta = function(text, fromPos1, toPos1) {
+	var cnt = 0;
+	var p = fromPos1;
+	while(p < toPos1) {
+		var hit = _string.indexAny(text, '\r\n', p);
+		if(!hit || hit >= toPos1) break;
+		cnt += 1;
+		if(text[hit] == 13 && hit + 1 < toPos1 && text[hit + 1] == 10) p = hit + 2;
+		else p = hit + 1;
+	}
+	return cnt;
+};
+
+findInFiles = function(rootDir, query, opts) {
+	opts = opts || {};
+	if(!rootDir || !..io.exist(rootDir) || !query || #query == 0) {
+		return { filesSearched = 0; filesMatched = 0; totalHits = 0; items = {} };
+	}
+	var re, err = _rx.compile(query, opts);
+	if(!re) return null, err;
+
+	var isNormalCaseSensitive = (opts.mode == "normal" && !opts.ignoreCase);
+	var filters = opts.filters || "*.*";
+	var recursive = (opts.recursive !== false);
+	var maxFileSize = opts.maxFileSize || (16 * 1024 * 1024);
+	var maxHits = opts.maxHits || 50000;
+
+	var filesSearched = 0;
+	var filesMatched = 0;
+	var totalHits = 0;
+	var items = {};
+
+	import fsys;
+	var scanDir;
+	scanDir = function(dir) {
+		if(totalHits >= maxHits) return;
+		fsys.enum(dir, "*.*", function(dirName, filename, fullpath) {
+			if(totalHits >= maxHits) return false;
+			if(!filename) {
+				// aardio fsys.enum 中目录条目 fileName 为 null，dirName 为目录名，fullpath 为完整目录路径
+				if(recursive && dirName && dirName != ".git" && dirName != "node_modules" && fullpath) {
+					scanDir(fullpath);
+				}
+				return;
+			}
+			if(!fullpath || !_matchFilters(filename, filters)) return;
+			filesSearched += 1;
+
+			var raw = ..string.load(fullpath);
+			if(!raw || #raw == 0 || #raw > maxFileSize) return;
+			// P0-10 修复：先检测编码（保留 UTF-16 LE/BE），再对非 UTF-16 做二进制 NUL 过滤；且仅对 UTF-8 做原始字节预筛
+			var det = _enc.detectEncoding(raw);
+			if(det != "utf16_le" && det != "utf16_be") {
+				var probeLen = _math.min(#raw, 512);
+				for(k = 1; probeLen; 1) {
+					if(raw[k] == 0) return;
+				}
+			}
+			if(isNormalCaseSensitive && (det == "utf8" || det == "utf8_bom")) {
+				if(!_string.indexOf(raw, query)) return;
+			}
+
+			var text = (det == "utf8") ? raw : _enc.decode(raw, det);
+			if(isNormalCaseSensitive && det != "utf8" && det != "utf8_bom") {
+				if(!_string.indexOf(text, query)) return;
+			}
+			var matches = re.findAll(text, maxHits - totalHits);
+			if(#matches > 0) {
+				filesMatched += 1;
+				var fileHits = {};
+				var curLine = 1;
+				var lastScanPos1 = 1;
+				for(mi = 1; #matches; 1) {
+					var m = matches[mi];
+					var targetPos1 = m.start + 1;
+					curLine += _countLinesDelta(text, lastScanPos1, targetPos1);
+					lastScanPos1 = targetPos1;
+					var snip = _extractLineSnippet(text, m.start);
+					_table.push(fileHits, {
+						line = curLine;
+						startOff = m.start;
+						endOff = m.end;
+						matchText = _string.slice(text, m.start + 1, m.end);
+						lineText = snip;
+					});
+					totalHits += 1;
+					if(totalHits >= maxHits) break;
+				}
+				_table.push(items, { path = fullpath; hits = fileHits });
+			}
+		}, false);
+	};
+
+	scanDir(..io.fullpath(rootDir));
+	re.free();
+	return {
+		filesSearched = filesSearched;
+		filesMatched = filesMatched;
+		totalHits = totalHits;
+		items = items;
+	};
+};
+
+// 在搜索结果中二次过滤（对标 FindInFinderDlg）
+findInResults = function(searchResult, subQuery, opts) {
+	if(!searchResult || !searchResult.items) return { filesMatched = 0; totalHits = 0; items = {} };
+	var re = _rx.compile(subQuery, opts || {});
+	if(!re) return { filesMatched = 0; totalHits = 0; items = {} };
+	var outItems = {};
+	var totalHits = 0;
+	for(i = 1; #searchResult.items; 1) {
+		var entry = searchResult.items[i];
+		var kept = {};
+		for(j = 1; #entry.hits; 1) {
+			var h = entry.hits[j];
+			if(re.exec(h.lineText, 0)) {
+				_table.push(kept, h);
+				totalHits += 1;
+			}
+		}
+		if(#kept > 0) _table.push(outItems, { path = entry.path; hits = kept });
+	}
+	re.free();
+	return { filesMatched = #outItems; totalHits = totalHits; items = outItems };
+};
+
+// 按指定文件列表搜索（供 Find in Projects 与多线程分片复用）
+findInFileList = function(filePaths, query, opts) {
+	opts = opts || {};
+	if(!filePaths || #filePaths == 0 || !query || #query == 0) {
+		return { filesSearched = 0; filesMatched = 0; totalHits = 0; items = {} };
+	}
+	var re, err = _rx.compile(query, opts);
+	if(!re) return null, err;
+
+	var isNormalCaseSensitive = (opts.mode == "normal" && !opts.ignoreCase);
+	var maxFileSize = opts.maxFileSize || (16 * 1024 * 1024);
+	var maxHits = opts.maxHits || 50000;
+	var filesSearched = 0;
+	var filesMatched = 0;
+	var totalHits = 0;
+	var items = {};
+
+	for(fi = 1; #filePaths; 1) {
+		if(totalHits >= maxHits) break;
+		var fullpath = filePaths[fi];
+		if(!fullpath || !..io.exist(fullpath)) continue;
+		filesSearched += 1;
+		var raw = ..string.load(fullpath);
+		if(!raw || #raw == 0 || #raw > maxFileSize) continue;
+		var det = _enc.detectEncoding(raw);
+		if(det != "utf16_le" && det != "utf16_be") {
+			var isBin = false;
+			for(k = 1; _math.min(#raw, 512); 1) { if(raw[k] == 0) { isBin = true; break; } }
+			if(isBin) continue;
+		}
+		if(isNormalCaseSensitive && (det == "utf8" || det == "utf8_bom")) {
+			if(!_string.indexOf(raw, query)) continue;
+		}
+		var text = (det == "utf8") ? raw : _enc.decode(raw, det);
+		var matches = re.findAll(text, maxHits - totalHits);
+		if(#matches > 0) {
+			filesMatched += 1;
+			var fileHits = {};
+			var curLine = 1;
+			var lastPos1 = 1;
+			for(mi = 1; #matches; 1) {
+				var m = matches[mi];
+				curLine += _countLinesDelta(text, lastPos1, m.start + 1);
+				lastPos1 = m.start + 1;
+				_table.push(fileHits, {
+					line = curLine;
+					startOff = m.start;
+					endOff = m.end;
+					matchText = _string.slice(text, m.start + 1, m.end);
+					lineText = _extractLineSnippet(text, m.start);
+				});
+				totalHits += 1;
+				if(totalHits >= maxHits) break;
+			}
+			_table.push(items, { path = fullpath; hits = fileHits });
+		}
+	}
+	re.free();
+	return { filesSearched = filesSearched; filesMatched = filesMatched; totalHits = totalHits; items = items };
+};
+
+var _fifSeq = 0;
+
+// 多核并行 Find in Files（使用 dit thread 工作池分片扫描，支持取消标志，双架构安全 + 线程句柄零泄漏）
+findInFilesParallel = function(rootDir, query, opts) {
+	opts = opts || {};
+	if(!rootDir || !..io.exist(rootDir) || !query || #query == 0) {
+		return { filesSearched = 0; filesMatched = 0; totalHits = 0; items = {}; workersUsed = 0 };
+	}
+	var filters = opts.filters || "*.*";
+	var recursive = (opts.recursive !== false);
+	var allFiles = {};
+	import fsys;
+	var collectDir;
+	collectDir = function(dir) {
+		fsys.enum(dir, "*.*", function(dirName, filename, fullpath) {
+			if(!filename) {
+				if(recursive && dirName && dirName != ".git" && dirName != "node_modules" && fullpath) collectDir(fullpath);
+				return;
+			}
+			if(fullpath && _matchFilters(filename, filters)) _table.push(allFiles, fullpath);
+		}, false);
+	};
+	collectDir(..io.fullpath(rootDir));
+
+	if(#allFiles <= 4 || opts.workers == 1) {
+		var r = findInFileList(allFiles, query, opts);
+		if(r) r.workersUsed = 1;
+		return r;
+	}
+
+	import thread;
+	import JSON;
+	_fifSeq += 1;
+	var workerCount = _math.min(opts.workers || 4, #allFiles);
+	var jobId = tostring(..time.tick()) ++ "_" ++ tostring(_fifSeq) ++ "_" ++ tostring(#allFiles);
+	thread.set("fif_cancel_" ++ jobId, false);
+
+	var shards = {};
+	for(w = 1; workerCount; 1) shards[w] = {};
+	for(i = 1; #allFiles; 1) {
+		var idx = ((i - 1) % workerCount) + 1;
+		_table.push(shards[idx], allFiles[i]);
+	}
+
+	var optsJson = JSON.stringify({
+		mode = opts.mode || "normal";
+		ignoreCase = opts.ignoreCase ? true : false;
+		wholeWord = opts.wholeWord ? true : false;
+		dotAll = opts.dotAll ? true : false;
+		maxFileSize = opts.maxFileSize || (16 * 1024 * 1024);
+		maxHits = opts.maxHits || 50000;
+	});
+
+	var handles = {};
+	for(w = 1; workerCount; 1) {
+		var shardJson = JSON.stringify(shards[w]);
+		var h = thread.create(function(jId, wId, sJson, qStr, oJson) {
+			import thread;
+			import JSON;
+			import ditnotepad.search.search_service;
+			if(thread.get("fif_cancel_" ++ jId)) return;
+			var paths = JSON.parse(sJson) || {};
+			var o = JSON.parse(oJson) || {};
+			var res = ditnotepad.search.findInFileList(paths, qStr, o);
+			if(res) thread.set("fif_res_" ++ jId ++ "_" ++ tostring(wId), JSON.stringify(res));
+		}, jobId, w, shardJson, query, optsJson);
+		if(h) _table.push(handles, h);
+	}
+	if(#handles > 0) {
+		thread.waitAll(handles);
+		for(hi = 1; #handles; 1) {
+			if(..raw.closehandle) ..raw.closehandle(handles[hi]);
+		}
+	}
+
+	var mergedItems = {};
+	var filesSearched = 0;
+	var filesMatched = 0;
+	var totalHits = 0;
+	for(w = 1; workerCount; 1) {
+		var key = "fif_res_" ++ jobId ++ "_" ++ tostring(w);
+		var rawRes = thread.get(key);
+		thread.set(key, null);
+		if(rawRes) {
+			var part = JSON.parse(rawRes);
+			if(part) {
+				filesSearched += (part.filesSearched || 0);
+				filesMatched += (part.filesMatched || 0);
+				totalHits += (part.totalHits || 0);
+				if(part.items) {
+					for(k = 1; #part.items; 1) _table.push(mergedItems, part.items[k]);
+				}
+			}
+		}
+	}
+	thread.set("fif_cancel_" ++ jobId, null);
+	return {
+		filesSearched = filesSearched;
+		filesMatched = filesMatched;
+		totalHits = totalHits;
+		items = mergedItems;
+		workersUsed = workerCount;
+	};
+};
+
+// 在项目面板（Project 1-3）所有文件中搜索
+findInProjects = function(projPanel, query, opts) {
+	if(!projPanel || !projPanel.projects) return { filesSearched = 0; filesMatched = 0; totalHits = 0; items = {} };
+	var paths = {};
+	for(i = 1; #projPanel.projects; 1) {
+		var p = projPanel.projects[i];
+		if(p.files) {
+			for(j = 1; #p.files; 1) _table.push(paths, p.files[j]);
+		}
+	}
+	return findInFileList(paths, query, opts);
+};

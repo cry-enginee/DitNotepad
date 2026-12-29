@@ -1,0 +1,213 @@
+// lib/ditnotepad/ops/print_engine.aardio
+// Direct2D DCRenderTarget + Win32 PrintDlgW 分页打印与打印预览引擎（Win x64 + Win x86 双架构）
+// 支持：页眉/页脚变量展开、行号开关、4 种打印色彩模式（wysiwyg / invert / bw / noBg）
+
+import ditnotepad.d2d.d2d1;
+import ditnotepad.ui.theme_manager;
+
+namespace ditnotepad.ops;
+
+var _raw = ..raw;
+var _string = ..string;
+var _table = ..table;
+var _math = ..math;
+var _is64 = (_raw.sizeof("pointer") == 8);
+
+var _g32 = _raw.loadDll("gdi32.dll");
+var _cdlg = _raw.loadDll("comdlg32.dll");
+
+var _apiStartDocW     = _g32.api("StartDocW", "int(addr hdc, pointer di)");
+var _apiEndDoc        = _g32.api("EndDoc", "int(addr hdc)");
+var _apiStartPage     = _g32.api("StartPage", "int(addr hdc)");
+var _apiEndPage       = _g32.api("EndPage", "int(addr hdc)");
+var _apiGetDeviceCaps = _g32.api("GetDeviceCaps", "int(addr hdc, int idx)");
+var _apiDeleteDC      = _g32.api("DeleteDC", "bool(addr hdc)");
+var _apiPrintDlgW     = _cdlg.api("PrintDlgW", "bool(pointer pd)");
+
+var _replacePlainAll = function(src, needle, repl) {
+	if(!src || #src == 0 || !needle || #needle == 0) return src || "";
+	repl = repl || "";
+	var out = src;
+	var pos = 1;
+	while(true) {
+		var s, e = _string.indexOf(out, needle, pos);
+		if(!s) break;
+		var left = (s > 1) ? _string.slice(out, 1, s - 1) : "";
+		var right = (e < #out) ? _string.slice(out, e + 1) : "";
+		out = left ++ repl ++ right;
+		pos = s + #repl;
+	}
+	return out;
+};
+
+var _expandPrintVars = function(tmpl, doc, pageNo, totalPages) {
+	if(!tmpl || #tmpl == 0) return "";
+	var full = (doc && doc.filePath && #doc.filePath > 0) ? doc.filePath : "Untitled";
+	var sp = ..io.splitpath(full);
+	var fname = sp ? (sp.file || full) : full;
+	var out = _replacePlainAll(tmpl, "$(FULL_CURRENT_PATH)", full);
+	out = _replacePlainAll(out, "$(FILE_NAME)", fname);
+	out = _replacePlainAll(out, "$(CURRENT_PRINTING_PAGE)", tostring(pageNo || 1));
+	out = _replacePlainAll(out, "$(TOTAL_PAGES)", tostring(totalPages || 1));
+	return out;
+};
+expandPrintVars = _expandPrintVars;
+
+// 计算文档分页清单（每页起始行与结束行）
+paginateDocument = function(doc, linesPerPage) {
+	var lc = doc ? _math.max(1, doc.lineCount()) : 1;
+	var lpp = _math.max(5, linesPerPage || 52);
+	var pages = {};
+	var r = 1;
+	while(r <= lc) {
+		var er = _math.min(lc, r + lpp - 1);
+		_table.push(pages, { startLine = r; endLine = er });
+		r = er + 1;
+	}
+	return pages;
+};
+
+// 将指定页通过 Direct2D DCRenderTarget 渲染到任意打印机 HDC 或内存预览 HDC
+renderPrintPageToDC = function(doc, hdc, physW, physH, dpi, pageIdx, pages, printPrefs, lexer) {
+	if(!doc || !hdc || physW <= 0 || physH <= 0) return false, "invalid_args";
+	printPrefs = printPrefs || {};
+	dpi = (dpi && dpi >= 72.0) ? dpi * 1.0 : 96.0;
+	var scale = dpi / 96.0;
+	var dipW = physW / scale;
+	var dipH = physH / scale;
+
+	var r, err = ..ditnotepad.d2d.D2DRenderer(0, physW, physH, "dc");
+	if(!r) return false, err;
+	r.setDpi(dpi);
+	if(!r.bindDC(hdc, physW, physH)) { r.release(); return false, "bindDC_failed"; }
+
+	var mode = printPrefs.colorMode || "wysiwyg";
+	var showLn = (printPrefs.printLineNumber !== false);
+	var activeTheme = printPrefs.theme;
+	var theme = (mode == "wysiwyg" && activeTheme) ? activeTheme : ..ditnotepad.ui.defaultLight();
+	var bg = (mode == "wysiwyg" && activeTheme) ? (activeTheme.bg || 0xFFFFFFFF) : 0xFFFFFFFF;
+	var fg = (mode == "bw") ? 0xFF000000 : ((mode == "wysiwyg" && activeTheme) ? (activeTheme.fg || 0xFF111111) : 0xFF111111);
+	var mono = (mode == "bw");
+
+	var padX = 42; var padY = 36;
+	var headerH = 26; var footerH = 24;
+	var bodyY = padY + headerH + 6;
+	var bodyH = _math.max(40, dipH - bodyY - padY - footerH - 6);
+	var lineH = 16.0;
+	var pg = pages[pageIdx] || { startLine = 1; endLine = _math.min(doc.lineCount(), 50) };
+
+	r.beginDraw();
+	r.clear(bg);
+
+	// 页眉
+	var hdrL = _expandPrintVars(printPrefs.headerLeft || "$(FULL_CURRENT_PATH)", doc, pageIdx, #pages);
+	r.drawText(hdrL, padX, padY, dipW - padX * 2, headerH, 0xFF555555, "Segoe UI", 10.0, 400, 0, 0, 2, true);
+	r.drawLine(padX, padY + headerH, dipW - padX, padY + headerH, 0xFFCCCCCC, 0.8);
+
+	// 正文行与可选行号
+	var lnW = showLn ? 44 : 0;
+	var y = bodyY;
+	for(row = pg.startLine; pg.endLine; 1) {
+		if(y + lineH > bodyY + bodyH) break;
+		if(showLn) {
+			r.drawText(tostring(row), padX, y, lnW - 8, lineH, 0xFF888888, "Consolas", 10.0, 400, 0, 1, 2, true);
+		}
+		var lineText = doc.getLine(row);
+		if(#lineText > 0) {
+			var tf = r.dwrite.getTextFormat("Consolas", 10.5, 400, 0, 1, 0, 0, 0);
+			if(tf) {
+				var tl = r.dwrite.createLayout(lineText, tf, dipW - padX * 2 - lnW, lineH + 4);
+				if(tl) {
+					if(!mono && lexer && doc.lang && doc.lang != "plain") {
+						var toks = lexer.tokenizeLine(row, lineText, doc.lang, doc);
+						if(toks) {
+							for(ti = 1; #toks; 1) {
+								var tk = toks[ti];
+								var col = theme.syntax[tk.kind] || fg;
+								var uStart = ..ditnotepad.d2d.com_vtable.utf16Len(_string.slice(lineText, 1, tk.start));
+								var uLen = ..ditnotepad.d2d.com_vtable.utf16Len(_string.slice(lineText, tk.start + 1, tk.end));
+								if(uLen > 0) tl.setDrawingEffect(r.getBrush(col), uStart, uLen);
+							}
+						}
+					}
+					r.drawTextLayout(padX + lnW, y, tl, fg);
+					tl.release();
+				}
+			}
+		}
+		y += lineH;
+	}
+
+	// 页脚
+	var fy = dipH - padY - footerH;
+	r.drawLine(padX, fy, dipW - padX, fy, 0xFFCCCCCC, 0.8);
+	var ftrR = _expandPrintVars(printPrefs.footerRight || "Page $(CURRENT_PRINTING_PAGE) / $(TOTAL_PAGES)", doc, pageIdx, #pages);
+	r.drawText(ftrR, padX, fy + 2, dipW - padX * 2, footerH, 0xFF555555, "Segoe UI", 10.0, 400, 0, 1, 2, true);
+
+	var ok = r.endDraw();
+	r.release();
+	return ok;
+};
+
+// 构建双架构精确字节对齐的 Win32 PRINTDLGW 缓冲区（Win64 = 120 字节；Win32 x86 = pshpack1 66 字节）
+buildPrintDlgBuffer = function(hwnd, flags) {
+	flags = (flags !== null) ? flags : (0x00000100/*PD_RETURNDC*/ | 0x00000004/*PD_NOSELECTION*/ | 0x00000008/*PD_NOPAGENUMS*/);
+	if(_is64) {
+		return _raw.buffer({
+			INT lStructSize = 120; INT _p0 = 0;
+			addr hwndOwner = hwnd || 0;
+			addr hDevMode = 0; addr hDevNames = 0; addr hDC = 0;
+			INT Flags = flags; WORD nFromPage = 1; WORD nToPage = 1;
+			WORD nMinPage = 1; WORD nMaxPage = 9999; WORD nCopies = 1; WORD _p1 = 0;
+			addr hInstance = 0; addr lCustData = 0;
+			pointer lpfnPrintHook = null; pointer lpfnSetupHook = null;
+			pointer lpPrintTemplateName = null; pointer lpSetupTemplateName = null;
+			addr hPrintTemplate = 0; addr hSetupTemplate = 0;
+		});
+	}
+	// Win32 x86 <commdlg.h> 使用 #include <pshpack1.h>：总大小严格 66 字节（前 34 字节自然对齐，34..65 全 0）
+	var pd32 = _raw.buffer(66);
+	var hdr32 = _raw.buffer({
+		INT lStructSize = 66;
+		INT hwndOwner = hwnd || 0;
+		INT hDevMode = 0; INT hDevNames = 0; INT hDC = 0;
+		INT Flags = flags;
+		WORD nFromPage = 1; WORD nToPage = 1;
+		WORD nMinPage = 1; WORD nMaxPage = 9999; WORD nCopies = 1;
+	});
+	_raw.copy(pd32, hdr32, 34);
+	return pd32;
+};
+
+// 调用系统原生 Win32 PrintDlgW 打印对话框并逐页打印（x64=120B / x86=66B）
+printDocumentWin32 = function(hwnd, doc, printPrefs, lexer) {
+	if(!doc) return false, "no_doc";
+	var flags = 0x00000100/*PD_RETURNDC*/ | 0x00000004/*PD_NOSELECTION*/ | 0x00000008/*PD_NOPAGENUMS*/;
+	var pd = buildPrintDlgBuffer(hwnd, flags);
+
+	if(!_apiPrintDlgW(pd)) return false, "cancelled";
+	var hdc = _is64 ? _raw.convert(pd, { addr h }, 32).h : _raw.convert(pd, { addr h }, 16).h;
+	if(!hdc) return false, "no_dc";
+
+	var pw = _apiGetDeviceCaps(hdc, 8/*HORZRES*/) || 2480;
+	var ph = _apiGetDeviceCaps(hdc, 10/*VERTRES*/) || 3508;
+	var dpi = _apiGetDeviceCaps(hdc, 88/*LOGPIXELSX*/) || 300;
+	var lpp = _math.max(20, _math.floor(((ph / (dpi / 96.0)) - 130) / 16.0));
+	var pages = paginateDocument(doc, lpp);
+
+	var docName = _raw.buffer(_string.toUtf16(doc.filePath || "DitNotepad Document") ++ '\x00\x00');
+	var di = _is64
+		? _raw.buffer({ INT cbSize = 40; INT _p0 = 0; pointer lpszDocName = docName; pointer lpszOutput = null; pointer lpszDatatype = null; INT fwType = 0; INT _p1 = 0 })
+		: _raw.buffer({ INT cbSize = 20; pointer lpszDocName = docName; pointer lpszOutput = null; pointer lpszDatatype = null; INT fwType = 0 });
+
+	if(_apiStartDocW(hdc, di) > 0) {
+		for(pi = 1; #pages; 1) {
+			_apiStartPage(hdc);
+			renderPrintPageToDC(doc, hdc, pw, ph, dpi, pi, pages, printPrefs, lexer);
+			_apiEndPage(hdc);
+		}
+		_apiEndDoc(hdc);
+	}
+	_apiDeleteDC(hdc);
+	return true, #pages;
+};

@@ -1,0 +1,707 @@
+// lib/ditnotepad/lang/lexer_engine.aardio
+// 混合双轨词法引擎：
+// 1) Top 30 主流语言纯 aardio-jit 增量词法器 + 直读 Notepad++ langs.model.xml（96 语言关键字）
+// 2) 完整 UDL 2.1 XML 解析/序列化/词法执行器
+// 3) 可选双架构 Lexilla.dll FFI 桥接层（覆盖剩余 90+ 冷门词法器）
+
+namespace ditnotepad.lang;
+
+var _string = ..string;
+var _table = ..table;
+var _raw = ..raw;
+var _ptrSize = _raw.sizeof("pointer");
+var _is64 = (_ptrSize == 8);
+
+var _toSet = function(str) {
+	var set = {};
+	if(!str) return set;
+	for w in _string.gmatch(str, "\S+") {
+		set[w] = true;
+	}
+	return set;
+};
+
+// Top 30 主流语言内置配置（未加载 langs.model.xml 时也可零依赖独立运行）
+var _BUILTIN_LANGS = {
+	cpp = {
+		lineComment = "//"; blockOpen = "/*"; blockClose = "*/"; preproc = "#";
+		kw = _toSet("alignas alignof auto break case catch class const constexpr continue default delete do else enum explicit extern false for friend goto if inline mutable namespace new noexcept nullptr operator private protected public register return sizeof static static_assert struct switch template this throw true try typedef typename union using virtual volatile while");
+		types = _toSet("bool char char8_t char16_t char32_t double float int int8_t int16_t int32_t int64_t long short signed size_t uint8_t uint16_t uint32_t uint64_t unsigned void wchar_t string vector map set unique_ptr shared_ptr");
+	};
+	c = {
+		lineComment = "//"; blockOpen = "/*"; blockClose = "*/"; preproc = "#";
+		kw = _toSet("auto break case const continue default do else enum extern for goto if inline register restrict return sizeof static struct switch typedef union volatile while");
+		types = _toSet("bool char double float int int8_t int16_t int32_t int64_t long short signed size_t uint8_t uint16_t uint32_t uint64_t unsigned void");
+	};
+	aardio = {
+		lineComment = "//"; blockOpen = "/*"; blockClose = "*/";
+		kw = _toSet("and begin break case catch class continue ctor default do else elseif end false for from function if import in namespace not null or owner return select self this throw true try var while with");
+		types = _toSet("string table math io raw win com thread time fsys console debug crypto fiber");
+	};
+	python = {
+		lineComment = "#";
+		kw = _toSet("False None True and as assert async await break class continue def del elif else except finally for from global if import in is lambda nonlocal not or pass raise return try while with yield match case");
+		types = _toSet("int float str bytes bool list dict set tuple object range len print self cls");
+	};
+	javascript = {
+		lineComment = "//"; blockOpen = "/*"; blockClose = "*/";
+		kw = _toSet("async await break case catch class const continue debugger default delete do else export extends false finally for from function if import in instanceof let new null of return static super switch this throw true try typeof undefined var void while with yield");
+		types = _toSet("Array Boolean Date Error Function JSON Map Math Number Object Promise RegExp Set String Symbol console window document");
+	};
+	typescript = {
+		lineComment = "//"; blockOpen = "/*"; blockClose = "*/";
+		kw = _toSet("abstract as async await break case catch class const continue declare default delete do else enum export extends false finally for from function if implements import in instanceof interface keyof let module namespace new null of package private protected public readonly return static super switch this throw true try type typeof undefined var void while with yield");
+		types = _toSet("any boolean never number object string symbol unknown Array Map Promise Record Set Partial Required");
+	};
+	csharp = {
+		lineComment = "//"; blockOpen = "/*"; blockClose = "*/"; preproc = "#";
+		kw = _toSet("abstract as async await base break case catch checked class const continue default delegate do else enum event explicit extern false finally fixed for foreach goto if implicit in interface internal is lock namespace new null operator out override params private protected public readonly ref return sealed sizeof stackalloc static struct switch this throw true try typeof unchecked unsafe using var virtual volatile while yield");
+		types = _toSet("bool byte char decimal double float int long object sbyte short string uint ulong ushort void Task List Dictionary");
+	};
+	java = {
+		lineComment = "//"; blockOpen = "/*"; blockClose = "*/";
+		kw = _toSet("abstract assert break case catch class const continue default do else enum extends false final finally for if implements import instanceof interface native new null package private protected public return static strictfp super switch synchronized this throw throws transient true try var volatile while");
+		types = _toSet("boolean byte char double float int long short void String Object List Map Set Integer Long Double");
+	};
+	go = {
+		lineComment = "//"; blockOpen = "/*"; blockClose = "*/";
+		kw = _toSet("break case chan const continue default defer else fallthrough for func go goto if import interface map package range return select struct switch type var true false nil iota");
+		types = _toSet("any bool byte comparable complex64 complex128 error float32 float64 int int8 int16 int32 int64 rune string uint uint8 uint16 uint32 uint64 uintptr");
+	};
+	rust = {
+		lineComment = "//"; blockOpen = "/*"; blockClose = "*/"; preproc = "#";
+		kw = _toSet("as async await break const continue crate dyn else enum extern false fn for if impl in let loop match mod move mut pub ref return self Self static struct super trait true type unsafe use where while");
+		types = _toSet("bool char f32 f64 i8 i16 i32 i64 i128 isize str u8 u16 u32 u64 u128 usize String Vec Option Result Box Arc Rc");
+	};
+	lua = {
+		lineComment = "--"; blockOpen = "--[["; blockClose = "]]";
+		kw = _toSet("and break do else elseif end false for function goto if in local nil not or repeat return then true until while");
+		types = _toSet("string table math io os coroutine debug package pairs ipairs tonumber tostring type pcall xpcall require");
+	};
+	php = {
+		lineComment = "//"; blockOpen = "/*"; blockClose = "*/";
+		kw = _toSet("abstract and array as break callable case catch class clone const continue declare default do echo else elseif empty enddeclare endfor endforeach endif endswitch endwhile enum eval exit extends false final finally fn for foreach function global goto if implements include include_once instanceof insteadof interface isset list match namespace new null or print private protected public readonly require require_once return static switch throw trait true try unset use var while xor yield");
+		types = _toSet("int float string bool iterable object mixed void never self parent");
+	};
+	sql = {
+		lineComment = "--"; blockOpen = "/*"; blockClose = "*/"; ignoreCase = true;
+		kw = _toSet("select from where insert into values update set delete create alter drop table index view join inner left right outer on group by order asc desc having limit offset distinct union all as and or not in is null like between exists case when then else end primary key foreign references default constraint begin commit rollback transaction");
+		types = _toSet("int integer bigint smallint tinyint float double decimal numeric varchar nvarchar char text blob boolean date datetime timestamp json");
+	};
+	bash = {
+		lineComment = "#";
+		kw = _toSet("if then else elif fi for while until do done case esac in function select time coproc local export readonly declare return exit break continue shift trap eval exec source true false");
+		types = _toSet("echo printf cd pwd ls grep sed awk find xargs cat cut sort uniq head tail test");
+	};
+	powershell = {
+		lineComment = "#"; blockOpen = "<#"; blockClose = "#>"; ignoreCase = true;
+		kw = _toSet("begin break catch class continue data do dynamicparam else elseif end enum exit filter finally for foreach from function if in param process return switch throw trap try until using var while");
+		types = _toSet("string int int64 double bool array hashtable object void pscustomobject");
+	};
+	batch = {
+		lineComment = "REM "; ignoreCase = true;
+		kw = _toSet("echo off on set setlocal endlocal if else not exist defined equ neq lss leq gtr geq for in do goto call exit shift pause start cls cd dir copy move del mkdir rmdir");
+		types = _toSet("errorlevel nul con aux prn");
+	};
+	json = { kw = _toSet("true false null"); types = {}; };
+	yaml = { lineComment = "#"; kw = _toSet("true false null yes no on off"); types = {}; };
+	toml = { lineComment = "#"; kw = _toSet("true false"); types = {}; };
+	ini  = { lineComment = ";"; kw = {}; types = {}; };
+	css  = { lineComment = "//"; blockOpen = "/*"; blockClose = "*/"; kw = _toSet("important media import keyframes from to and not only screen print"); types = {}; };
+	html = { isMarkup = true; };
+	xml  = { isMarkup = true; };
+	markdown = { isMarkdown = true; };
+	diff = { isDiff = true; };
+	ruby = { lineComment = "#"; kw = _toSet("alias and begin break case class def defined? do else elsif end ensure false for if in module next nil not or redo rescue retry return self super then true undef unless until when while yield"); types = {}; };
+	swift = { lineComment = "//"; blockOpen = "/*"; blockClose = "*/"; kw = _toSet("actor async await break case catch class continue default defer do else enum extension fallthrough false fileprivate for func guard if import in init internal is let nil open operator private protocol public repeat return self Self static struct subscript super switch throw throws true try typealias var where while"); types = _toSet("Int Double Float Bool String Array Dictionary Set Optional Any Void"); };
+	kotlin = { lineComment = "//"; blockOpen = "/*"; blockClose = "*/"; kw = _toSet("as break class continue do else false for fun if in interface is null object package return super this throw true try typealias typeof val var when while by catch constructor data enum finally import init internal open override private protected public sealed suspend"); types = _toSet("Int Long Double Float Boolean Char String Unit Any List Map Set"); };
+};
+
+var _isIdentStart = function(b) {
+	return (b >= 65 && b <= 90) || (b >= 97 && b <= 122) || b == 95 || b == 36 || b >= 0x80;
+};
+var _isIdentChar = function(b) {
+	return _isIdentStart(b) || (b >= 48 && b <= 57);
+};
+
+// 通用高性能行词法扫描器（支持跨行块注释/多行字符串/MD 围栏状态机 + 关键字/类型/数字/字符串/XML/Markdown/Diff）
+var _tokenizeLineWithSpec = function(line, spec, inState) {
+	var tokens = {};
+	if(!line || #line == 0 || !spec) return tokens, inState;
+	var n = #line;
+
+	// Diff 专用
+	if(spec.isDiff) {
+		var b1 = line[1];
+		if(b1 == '+'#) _table.push(tokens, { start = 0; end = n; kind = "comment" });
+		elseif(b1 == '-'#) _table.push(tokens, { start = 0; end = n; kind = "error" });
+		elseif(b1 == '@'#) _table.push(tokens, { start = 0; end = n; kind = "keyword" });
+		return tokens, null;
+	}
+
+	// Markdown (GFM) 完整词法器（支持跨行 ``` 围栏代码块状态跟踪）
+	if(spec.isMarkdown) {
+		var tr = _string.trimLeft(line, ' \t');
+		var leadLen = n - #tr;
+		if(_string.startWith(tr, "```") || _string.startWith(tr, "~~~")) {
+			_table.push(tokens, { start = 0; end = n; kind = "preproc"; bold = true });
+			return tokens, (inState == "md_code") ? null : "md_code";
+		}
+		if(inState == "md_code") {
+			_table.push(tokens, { start = 0; end = n; kind = "str" });
+			return tokens, "md_code";
+		}
+		if(_string.startWith(tr, "#")) {
+			_table.push(tokens, { start = 0; end = n; kind = "keyword"; bold = true });
+			return tokens, null;
+		}
+		if(_string.startWith(tr, ">")) {
+			_table.push(tokens, { start = 0; end = n; kind = "comment"; italic = true });
+			return tokens, null;
+		}
+		var hrCheck = _string.replace(_string.trim(tr), " ", "");
+		if(#hrCheck >= 3 && (hrCheck == _string.repeat(#hrCheck, "-") || hrCheck == _string.repeat(#hrCheck, "*") || hrCheck == _string.repeat(#hrCheck, "_"))) {
+			_table.push(tokens, { start = 0; end = n; kind = "preproc" });
+			return tokens, null;
+		}
+		// 列表/任务复选前缀高亮
+		if(_string.startWith(tr, "- [ ] ") || _string.startWith(tr, "- [x] ") || _string.startWith(tr, "- [X] ")) {
+			_table.push(tokens, { start = leadLen; end = leadLen + 5; kind = "keyword2"; bold = true });
+		} elseif(_string.startWith(tr, "- ") || _string.startWith(tr, "* ") || _string.startWith(tr, "+ ")) {
+			_table.push(tokens, { start = leadLen; end = leadLen + 1; kind = "keyword2"; bold = true });
+		}
+		// 行内扫描：表格竖线、行内代码、加粗、删除线、斜体、链接
+		var mi = 1;
+		while(mi <= n) {
+			var b = line[mi];
+			if(b == '|'#) {
+				_table.push(tokens, { start = mi - 1; end = mi; kind = "typeName" });
+				mi += 1;
+				continue;
+			}
+			if(b == '`'#) {
+				var ce = _string.indexOf(line, "`", mi + 1);
+				if(ce) {
+					_table.push(tokens, { start = mi - 1; end = ce; kind = "str" });
+					mi = ce + 1;
+					continue;
+				}
+			}
+			if(mi + 1 <= n && ((b == '*'# && line[mi + 1] == '*'#) || (b == '_'# && line[mi + 1] == '_'#))) {
+				var delim = _string.slice(line, mi, mi + 1);
+				var ce = _string.indexOf(line, delim, mi + 2);
+				if(ce) {
+					_table.push(tokens, { start = mi - 1; end = ce + 1; kind = "funcName"; bold = true });
+					mi = ce + 2;
+					continue;
+				}
+			}
+			if(mi + 1 <= n && b == '~'# && line[mi + 1] == '~'#) {
+				var ce = _string.indexOf(line, "~~", mi + 2);
+				if(ce) {
+					_table.push(tokens, { start = mi - 1; end = ce + 1; kind = "comment" });
+					mi = ce + 2;
+					continue;
+				}
+			}
+			if(b == '*'# && mi < n && line[mi + 1] != 32) {
+				var ce = _string.indexOf(line, "*", mi + 1);
+				if(ce && ce > mi + 1) {
+					_table.push(tokens, { start = mi - 1; end = ce; kind = "attr"; italic = true });
+					mi = ce + 1;
+					continue;
+				}
+			}
+			if((b == '!'# && mi < n && line[mi + 1] == '['#) || b == '['#) {
+				var rb = _string.indexOf(line, "]", mi + 1);
+				if(rb && rb + 1 <= n && line[rb + 1] == '('#) {
+					var rp = _string.indexOf(line, ")", rb + 2);
+					if(rp) {
+						_table.push(tokens, { start = mi - 1; end = rb; kind = "tag"; bold = true });
+						_table.push(tokens, { start = rb; end = rp; kind = "attr" });
+						mi = rp + 1;
+						continue;
+					}
+				}
+			}
+			mi += 1;
+		}
+		return tokens, null;
+	}
+
+	// HTML / XML 标记词法器（支持跨行 <!-- ... --> 块注释状态）
+	if(spec.isMarkup) {
+		var i = 1;
+		var state = inState;
+		if(state == "xml_comment") {
+			var ce = _string.indexOf(line, "-->", 1);
+			if(!ce) {
+				_table.push(tokens, { start = 0; end = n; kind = "comment"; italic = true });
+				return tokens, "xml_comment";
+			}
+			_table.push(tokens, { start = 0; end = ce + 2; kind = "comment"; italic = true });
+			i = ce + 3;
+			state = null;
+		}
+		while(i <= n) {
+			if(_string.slice(line, i, i + 3) == "<!--") {
+				var ce = _string.indexOf(line, "-->", i + 4);
+				if(!ce) {
+					_table.push(tokens, { start = i - 1; end = n; kind = "comment"; italic = true });
+					return tokens, "xml_comment";
+				}
+				var endPos = ce + 2;
+				_table.push(tokens, { start = i - 1; end = endPos; kind = "comment"; italic = true });
+				i = endPos + 1;
+				continue;
+			}
+			if(line[i] == '<'#) {
+				var gt = _string.indexOf(line, ">", i + 1) || n;
+				// 提取标签名
+				var j = i + 1;
+				if(j <= gt && (line[j] == '/'# || line[j] == '?'# || line[j] == '!'#)) j += 1;
+				var ns = j;
+				while(j <= gt && _isIdentChar(line[j]) || (j <= gt && (line[j] == '-'# || line[j] == ':'#))) j += 1;
+				_table.push(tokens, { start = i - 1; end = j - 1; kind = "tag"; bold = true });
+				// 扫描标签内属性与字符串
+				while(j <= gt) {
+					var b = line[j];
+					if(b == '"'# || b == "'"#) {
+						var qs = j;
+						var q = b;
+						j += 1;
+						while(j <= gt && line[j] != q) j += 1;
+						if(j <= gt) j += 1;
+						_table.push(tokens, { start = qs - 1; end = j - 1; kind = "str" });
+					} elseif(_isIdentStart(b)) {
+						var as = j;
+						while(j <= gt && (_isIdentChar(line[j]) || line[j] == '-'# || line[j] == ':'#)) j += 1;
+						_table.push(tokens, { start = as - 1; end = j - 1; kind = "attr" });
+					} else {
+						j += 1;
+					}
+				}
+				i = gt + 1;
+				continue;
+			}
+			i += 1;
+		}
+		return tokens, state;
+	}
+
+	// 预处理指令行（仅在非块注释状态生效）
+	if(spec.preproc && !inState) {
+		var tr = _string.trimLeft(line, ' \t');
+		if(_string.startWith(tr, spec.preproc)) {
+			_table.push(tokens, { start = 0; end = n; kind = "preproc" });
+			return tokens, null;
+		}
+	}
+
+	var lc = spec.lineComment;
+	var bo = spec.blockOpen;
+	var bc = spec.blockClose;
+	var kw = spec.kw || {};
+	var types = spec.types || {};
+	var icase = spec.ignoreCase ? true : false;
+
+	var i = 1;
+	var outState = inState;
+
+	// 若上一行未闭合多行块注释（/* ... */、--[[ ... ]]、<# ... #>）
+	if(outState == "block" && bc) {
+		var ce = _string.indexOf(line, bc, 1);
+		if(!ce) {
+			_table.push(tokens, { start = 0; end = n; kind = "comment"; italic = true });
+			return tokens, "block";
+		}
+		_table.push(tokens, { start = 0; end = ce + #bc - 1; kind = "comment"; italic = true });
+		i = ce + #bc;
+		outState = null;
+	}
+
+	while(i <= n) {
+		var b = line[i];
+		if(b == 32 || b == 9) { i += 1; continue; }
+
+		// 行注释
+		if(lc && i + #lc - 1 <= n) {
+			var seg = _string.slice(line, i, i + #lc - 1);
+			if(icase ? (_string.lower(seg) == _string.lower(lc)) : (seg == lc)) {
+				_table.push(tokens, { start = i - 1; end = n; kind = "comment"; italic = true });
+				break;
+			}
+		}
+
+		// 块注释（支持跨行延展并传播状态至下一行）
+		if(bo && bc && i + #bo - 1 <= n && _string.slice(line, i, i + #bo - 1) == bo) {
+			var ce = _string.indexOf(line, bc, i + #bo);
+			if(!ce) {
+				_table.push(tokens, { start = i - 1; end = n; kind = "comment"; italic = true });
+				return tokens, "block";
+			}
+			var endPos = ce + #bc - 1;
+			_table.push(tokens, { start = i - 1; end = endPos; kind = "comment"; italic = true });
+			i = endPos + 1;
+			continue;
+		}
+
+		// 字符串字面量
+		if(b == '"'# || b == "'"# || b == '`'#) {
+			var qs = i;
+			var q = b;
+			i += 1;
+			while(i <= n) {
+				if(line[i] == 92/*\*/ && i < n) { i += 2; continue; }
+				if(line[i] == q) { i += 1; break; }
+				i += 1;
+			}
+			_table.push(tokens, { start = qs - 1; end = i - 1; kind = "str" });
+			continue;
+		}
+
+		// 数字字面量（含 0x 十六进制与小数）
+		if(b >= 48 && b <= 57) {
+			var ns = i;
+			i += 1;
+			while(i <= n) {
+				var c = line[i];
+				if((c >= 48 && c <= 57) || (c >= 65 && c <= 70) || (c >= 97 && c <= 102) || c == 'x'# || c == 'X'# || c == '.'# || c == '_'#) {
+					i += 1;
+				} else break;
+			}
+			_table.push(tokens, { start = ns - 1; end = i - 1; kind = "number" });
+			continue;
+		}
+
+		// 标识符 / 关键字 / 类型 / 函数调用
+		if(_isIdentStart(b)) {
+			var ws = i;
+			i += 1;
+			while(i <= n && _isIdentChar(line[i])) i += 1;
+			var word = _string.slice(line, ws, i - 1);
+			var key = icase ? _string.lower(word) : word;
+			if(kw[key]) {
+				_table.push(tokens, { start = ws - 1; end = i - 1; kind = "keyword"; bold = true });
+			} elseif(types[key]) {
+				_table.push(tokens, { start = ws - 1; end = i - 1; kind = "typeName" });
+			} elseif(i <= n && line[i] == '('#) {
+				_table.push(tokens, { start = ws - 1; end = i - 1; kind = "funcName" });
+			}
+			continue;
+		}
+
+		i += 1;
+	}
+	return tokens, outState;
+};
+
+// ============================================================
+// UDL 2.1（User Defined Language）完整 XML 解析、序列化与词法执行
+// ============================================================
+var _parseAttr = function(tag, name) {
+	return _string.match(tag, name ++ '="([^"]*)"');
+};
+
+// 跨行安全 XML 块遍历器：<tagName attrs>body</tagName>
+var _eachXmlBlock = function(xml, tagName, cb) {
+	var openPrefix = "<" ++ tagName ++ " ";
+	var closeTag = "</" ++ tagName ++ ">";
+	var pos = 1;
+	while(true) {
+		var s, e = _string.indexOf(xml, openPrefix, pos);
+		if(!s) break;
+		var gt = _string.indexOf(xml, ">", e + 1);
+		if(!gt) break;
+		if(gt > 1 && xml[gt - 1] == '/'#) {
+			// 自闭合
+			cb(_string.slice(xml, e + 1, gt - 2), "");
+			pos = gt + 1;
+			continue;
+		}
+		var cs, ce = _string.indexOf(xml, closeTag, gt + 1);
+		if(!cs) break;
+		cb(_string.slice(xml, e + 1, gt - 1), _string.slice(xml, gt + 1, cs - 1));
+		pos = ce + 1;
+	}
+};
+
+var _parseUdlXml = function(xmlText) {
+	var udls = {};
+	if(!xmlText || #xmlText == 0) return udls;
+	_eachXmlBlock(xmlText, "UserLang", function(attrs, body) {
+		var name = _parseAttr(attrs, "name") || "UserLang";
+		var ext = _parseAttr(attrs, "ext") || "";
+		var udl = {
+			name = name;
+			ext = ext;
+			udlVersion = _parseAttr(attrs, "udlVersion") || "2.1";
+			ignoreCase = false;
+			keywordGroups = {};
+			prefixModes = {};
+			lineComment = "";
+			blockOpen = "";
+			blockClose = "";
+			folderOpen = {};
+			folderClose = {};
+			operators = {};
+			delimiters = {};
+			styles = {};
+		};
+		var globalTag = _string.match(body, "\<Global\s+([^>]+)\>");
+		if(globalTag) {
+			var cs = _parseAttr(globalTag, "caseIgnored");
+			udl.ignoreCase = (cs == "yes");
+		}
+		_eachXmlBlock(body, "Keywords", function(kAttrs, kBody) {
+			var kn = _parseAttr(kAttrs, "name") || "";
+			var words = _string.trim(kBody || "");
+			if(_string.startWith(kn, "Keywords")) {
+				var idx = ..tonumber(_string.slice(kn, 9));
+				if(idx && idx >= 1 && idx <= 8) udl.keywordGroups[idx] = _toSet(words);
+			} elseif(kn == "Comments") {
+				// 按空白拆词解析 00(行注释)/03(块注释开)/04(块注释闭)，空值绝不误捕下一标记
+				for tok in _string.gmatch(words, "\S+") {
+					if(_string.startWith(tok, "00") && #tok > 2) udl.lineComment = _string.slice(tok, 3);
+					elseif(_string.startWith(tok, "03") && #tok > 2) udl.blockOpen = _string.slice(tok, 3);
+					elseif(_string.startWith(tok, "04") && #tok > 2) udl.blockClose = _string.slice(tok, 3);
+				}
+			} elseif(kn == "Folders in code1, open") {
+				udl.folderOpen = _toSet(words);
+			} elseif(kn == "Folders in code1, close") {
+				udl.folderClose = _toSet(words);
+			} elseif(kn == "Operators1") {
+				udl.operators = _toSet(words);
+			}
+		});
+		var mergedKw = {};
+		var mergedTypes = {};
+		for(g = 1; 4; 1) {
+			if(udl.keywordGroups[g]) {
+				for(w, _ in udl.keywordGroups[g]) mergedKw[udl.ignoreCase ? _string.lower(w) : w] = true;
+			}
+		}
+		for(g = 5; 8; 1) {
+			if(udl.keywordGroups[g]) {
+				for(w, _ in udl.keywordGroups[g]) mergedTypes[udl.ignoreCase ? _string.lower(w) : w] = true;
+			}
+		}
+		udl.spec = {
+			lineComment = (#udl.lineComment > 0) ? udl.lineComment : null;
+			blockOpen = (#udl.blockOpen > 0) ? udl.blockOpen : null;
+			blockClose = (#udl.blockClose > 0) ? udl.blockClose : null;
+			ignoreCase = udl.ignoreCase;
+			kw = mergedKw;
+			types = mergedTypes;
+		};
+		udls[name] = udl;
+	});
+	return udls;
+};
+parseUdlXml = _parseUdlXml;
+
+var _xmlEscape = function(s) {
+	if(!s || #s == 0) return "";
+	var out = {};
+	for(i = 1; #s; 1) {
+		var b = s[i];
+		if(b == '&'#) _table.push(out, "&amp;");
+		elseif(b == '<'#) _table.push(out, "&lt;");
+		elseif(b == '>'#) _table.push(out, "&gt;");
+		elseif(b == '"'#) _table.push(out, "&quot;");
+		elseif(b == "'"#) _table.push(out, "&apos;");
+		else _table.push(out, _string.slice(s, i, i));
+	}
+	return _string.join(out);
+};
+
+serializeUdlXml = function(udl) {
+	var joinSet = function(s) {
+		var arr = {};
+		if(s) { for(k, _ in s) _table.push(arr, k); }
+		_table.sort(arr);
+		return _xmlEscape(_string.join(arr, " "));
+	};
+	var lines = {
+		'<NotepadPlus>';
+		'    <UserLang name="' ++ _xmlEscape(udl.name || "Custom") ++ '" ext="' ++ _xmlEscape(udl.ext || "") ++ '" udlVersion="2.1">';
+		'        <Settings>';
+		'            <Global caseIgnored="' ++ (udl.ignoreCase ? "yes" : "no") ++ '" allowFoldOfComments="no" foldCompact="no" forcePureLC="0" decimalSeparator="0" />';
+		'        </Settings>';
+		'        <KeywordLists>';
+		'            <Keywords name="Comments">00' ++ _xmlEscape(udl.lineComment || "") ++ ' 01 02 03' ++ _xmlEscape(udl.blockOpen || "") ++ ' 04' ++ _xmlEscape(udl.blockClose || "") ++ '</Keywords>';
+		'            <Keywords name="Folders in code1, open">' ++ joinSet(udl.folderOpen) ++ '</Keywords>';
+		'            <Keywords name="Folders in code1, close">' ++ joinSet(udl.folderClose) ++ '</Keywords>';
+	};
+	for(g = 1; 8; 1) {
+		_table.push(lines, '            <Keywords name="Keywords' ++ tostring(g) ++ '">' ++ joinSet(udl.keywordGroups ? udl.keywordGroups[g] : null) ++ '</Keywords>');
+	}
+	_table.push(lines, '        </KeywordLists>');
+	_table.push(lines, '    </UserLang>');
+	_table.push(lines, '</NotepadPlus>');
+	return _string.join(lines, '\r\n');
+};
+
+// ============================================================
+// 可选双架构 Lexilla.dll FFI 桥接层
+// ============================================================
+class LexillaBridge {
+	ctor() {
+		this.dll = null;
+		this.available = false;
+		this.lexerCount = 0;
+		var arch = _is64 ? "x64" : "x86";
+		var path = ..io.fullpath("assets/native/" ++ arch ++ "/Lexilla.dll");
+		if(path && ..io.exist(path)) {
+			try {
+				var d = _raw.loadDll(path, , "stdcall");
+				if(d) {
+					this.dll = d;
+					this.fnGetCount = d.api("GetLexerCount", "int()", "stdcall");
+					this.fnGetName  = d.api("GetLexerName", "void(INT idx, pointer buf, int bufLen)", "stdcall");
+					this.fnCreate   = d.api("CreateLexer", "pointer(string name)", "stdcall");
+					this.lexerCount = this.fnGetCount ? this.fnGetCount() : 0;
+					this.available = (this.lexerCount > 0);
+				}
+			} catch(e) {}
+		}
+	};
+
+	listExternalLexers = function() {
+		var list = {};
+		if(!this.available || !this.fnGetName) return list;
+		var buf = _raw.buffer(128);
+		for(i = 0; this.lexerCount - 1; 1) {
+			this.fnGetName(i, buf, 128);
+			var s = _raw.str(buf);
+			if(s && #s > 0) _table.push(list, s);
+		}
+		return list;
+	};
+}
+
+// ============================================================
+// 统一词法管理器（支持直读 langs.model.xml 96 语言 + Top 30 + UDL 2.1 + 可选 Lexilla 桥）
+// ============================================================
+class LexerEngine {
+	ctor() {
+		this.langs = {};
+		this.udls = {};
+		this.extToLang = {};
+		this.stateCache = {}; // docId -> { ver, lang, endStates = {}, maxComputed = 0 }
+		this.lexilla = ..ditnotepad.lang.LexillaBridge();
+
+		for(name, spec in _BUILTIN_LANGS) {
+			this.langs[name] = spec;
+		}
+	};
+
+	// 直接加载 Notepad++ 官方 langs.model.xml（补全全部 96 种语言关键字与扩展名映射！）
+	loadNppLangsXml = function(xmlPath) {
+		if(!xmlPath || !..io.exist(xmlPath)) return 0;
+		var xml = ..string.load(xmlPath);
+		if(!xml) return 0;
+		var count = 0;
+		_eachXmlBlock(xml, "Language", function(attrs, body) {
+			var name = _parseAttr(attrs, "name");
+			if(!name) return;
+			var lname = _string.lower(name);
+			var exts = _parseAttr(attrs, "ext") || "";
+			var lc = _parseAttr(attrs, "commentLine");
+			var bo = _parseAttr(attrs, "commentStart");
+			var bc = _parseAttr(attrs, "commentEnd");
+
+			for e in _string.gmatch(exts, "\S+") {
+				this.extToLang["." ++ _string.lower(e)] = lname;
+			}
+
+			var kwSet = {};
+			var typeSet = {};
+			_eachXmlBlock(body, "Keywords", function(kAttrs, kBody) {
+				var kn = _string.lower(_parseAttr(kAttrs, "name") || "");
+				if(_string.indexOf(kn, "type")) {
+					for w in _string.gmatch(kBody, "\S+") typeSet[w] = true;
+				} else {
+					for w in _string.gmatch(kBody, "\S+") kwSet[w] = true;
+				}
+			});
+
+			if(!this.langs[lname]) {
+				this.langs[lname] = {
+					lineComment = (lc && #lc > 0) ? lc : null;
+					blockOpen = (bo && #bo > 0) ? bo : null;
+					blockClose = (bc && #bc > 0) ? bc : null;
+					kw = kwSet;
+					types = typeSet;
+				};
+			} else {
+				var dst = this.langs[lname];
+				var ic = dst.ignoreCase ? true : false;
+				if(dst.kw) { for(w, _ in kwSet) dst.kw[ic ? _string.lower(w) : w] = true; }
+				if(dst.types) { for(w, _ in typeSet) dst.types[ic ? _string.lower(w) : w] = true; }
+			}
+			count += 1;
+		});
+		return count;
+	};
+
+	registerUdlFromXml = function(xmlText) {
+		var parsed = _parseUdlXml(xmlText);
+		var cnt = 0;
+		for(name, udl in parsed) {
+			this.udls[name] = udl;
+			this.langs["udl:" ++ name] = udl.spec;
+			for e in _string.gmatch(udl.ext || "", "\S+") {
+				this.extToLang["." ++ _string.lower(e)] = "udl:" ++ name;
+			}
+			cnt += 1;
+		}
+		return cnt;
+	};
+
+	resolveLangByExtension = function(filePath) {
+		if(!filePath) return "plain";
+		var lp = _string.lower(filePath);
+		var dot = _string.lastIndexAny(lp, ".");
+		if(dot) {
+			var ext = _string.slice(lp, dot);
+			if(this.extToLang[ext]) return this.extToLang[ext];
+		}
+		return "plain";
+	};
+
+	getLineStartState = function(doc, row, spec) {
+		if(!doc || !spec || row <= 1 || doc.isLargeFile || row > 25000) return null;
+		var sc = this.stateCache[doc.id];
+		if(!sc || sc.ver != doc.version || sc.lang != doc.lang) {
+			sc = { ver = doc.version; lang = doc.lang; endStates = {}; maxComputed = 0 };
+			this.stateCache[doc.id] = sc;
+		}
+		if(row - 1 > sc.maxComputed) {
+			var st = (sc.maxComputed > 0) ? sc.endStates[sc.maxComputed] : null;
+			for(r = sc.maxComputed + 1; row - 1; 1) {
+				var _, nextSt = _tokenizeLineWithSpec(doc.getLine(r), spec, st);
+				sc.endStates[r] = nextSt;
+				st = nextSt;
+			}
+			sc.maxComputed = row - 1;
+		}
+		return sc.endStates[row - 1];
+	};
+
+	tokenizeLine = function(row, lineText, langName, doc, explicitInState) {
+		if(!langName || langName == "plain") return null, null;
+		var spec = this.langs[langName] || this.langs[_string.lower(langName)];
+		if(!spec) return null, null;
+		var inState = (explicitInState !== null) ? explicitInState : (doc ? this.getLineStartState(doc, row, spec) : null);
+		var toks, outState = _tokenizeLineWithSpec(lineText, spec, inState);
+		return toks, outState;
+	};
+
+	listLanguages = function() {
+		var arr = {};
+		for(k, _ in this.langs) _table.push(arr, k);
+		_table.sort(arr);
+		return arr;
+	};
+}

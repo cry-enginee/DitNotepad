@@ -1,0 +1,335 @@
+// lib/ditnotepad/ui/workspace_model.aardio
+// 双视图分屏工作台、标签栏（Pin / 5 色 / 10 种排序 / 克隆共享）、同步滚动/缩放、窗口形态与 6 段状态栏
+
+import ditnotepad.core.file_manager;
+import ditnotepad.core.encoding;
+import ditnotepad.editor.editor_view;
+import ditnotepad.ui.theme_manager;
+
+namespace ditnotepad.ui;
+
+var _table = ..table;
+var _string = ..string;
+var _enc = ..ditnotepad.core.encoding;
+
+class WorkspaceModel {
+	ctor(opts) {
+		opts = opts || {};
+		this.fileManager = ..ditnotepad.core.FileManager(opts);
+		this.themeManager = ..ditnotepad.ui.ThemeManager();
+
+		// 双视图模型（主视图 + 副视图）
+		this.mainTabs = {};
+		this.subTabs = {};
+		this.activeViewName = "main"; // "main" | "sub"
+		this.mainActiveIdx = 0;
+		this.subActiveIdx = 0;
+		this.splitVisible = false;
+		this.splitOrientation = "vertical"; // "vertical" | "horizontal"
+		this.splitRatio = 0.5;
+		this.syncScrollV = false;
+		this.syncScrollH = false;
+		this.syncZoom = false;
+
+		this.mainView = ..ditnotepad.editor.EditorView("main");
+		this.subView = ..ditnotepad.editor.EditorView("sub");
+
+		// 窗口形态（对标 Notepad++ View）
+		this.alwaysOnTop = false;
+		this.fullScreen = false;
+		this.postItMode = false;
+		this.distractionFree = false;
+		this.distractionFreeDivPart = 5;
+		this.tabMultiLine = false;
+		this.tabVertical = false;
+	};
+
+	getActiveTabs = function() {
+		return (this.activeViewName == "sub" && this.splitVisible) ? this.subTabs : this.mainTabs;
+	};
+
+	getActiveView = function() {
+		return (this.activeViewName == "sub" && this.splitVisible) ? this.subView : this.mainView;
+	};
+
+	getActiveBuffer = function() {
+		if(this.activeViewName == "sub" && this.splitVisible) {
+			return this.subTabs[this.subActiveIdx];
+		}
+		return this.mainTabs[this.mainActiveIdx];
+	};
+
+	newDocument = function(initialText, opts) {
+		var buf = this.fileManager.createNew(initialText, opts);
+		var tabs = this.getActiveTabs();
+		_table.push(tabs, buf);
+		this.activateTab(this.activeViewName, #tabs);
+		return buf;
+	};
+
+	openFile = function(path, forceEncoding) {
+		var buf, err, existed = this.fileManager.openFile(path, forceEncoding);
+		if(!buf) return null, err;
+		if(existed) {
+			// 若已在当前视图中打开，直接激活
+			for(i = 1; #this.mainTabs; 1) {
+				if(this.mainTabs[i] == buf) { this.activateTab("main", i); return buf; }
+			}
+			for(i = 1; #this.subTabs; 1) {
+				if(this.subTabs[i] == buf) { this.activateTab("sub", i); return buf; }
+			}
+		}
+		var tabs = this.getActiveTabs();
+		_table.push(tabs, buf);
+		this.activateTab(this.activeViewName, #tabs);
+		return buf;
+	};
+
+	saveActiveViewState = function(viewName) {
+		var tabs = (viewName == "sub") ? this.subTabs : this.mainTabs;
+		var curIdx = (viewName == "sub") ? this.subActiveIdx : this.mainActiveIdx;
+		var view = (viewName == "sub") ? this.subView : this.mainView;
+		var prevBuf = (curIdx >= 1 && curIdx <= #tabs) ? tabs[curIdx] : null;
+		if(prevBuf && view && view.doc == prevBuf.doc) {
+			if(!prevBuf.viewStates) prevBuf.viewStates = {};
+			var cursCopy = {};
+			for(i = 1; #view.cursors; 1) {
+				var c = view.cursors[i];
+				_table.push(cursCopy, { anchor = c.anchor; caret = c.caret; wantCol = c.wantCol || 0 });
+			}
+			var foldCopy = {};
+			for(k, v in view.foldedLines) foldCopy[k] = v;
+			prevBuf.viewStates[viewName] = {
+				scrollLine = view.scrollLine;
+				scrollX = view.scrollX;
+				cursors = cursCopy;
+				foldedLines = foldCopy;
+			};
+		}
+	};
+
+	activateTab = function(viewName, idx) {
+		var tabs = (viewName == "sub") ? this.subTabs : this.mainTabs;
+		if(idx < 1 || idx > #tabs) return false;
+		// 切换前先保存原激活标签的光标、滚动与折叠状态，切回时不丢位置
+		this.saveActiveViewState(viewName);
+		this.activeViewName = viewName;
+		var buf = tabs[idx];
+		var view = (viewName == "sub") ? this.subView : this.mainView;
+		if(viewName == "sub") this.subActiveIdx = idx;
+		else this.mainActiveIdx = idx;
+
+		view.setDocument(buf.doc);
+		view.wordWrap = buf.wordWrap;
+		view.rtl = buf.rtl;
+		if(buf.viewStates && buf.viewStates[viewName]) {
+			var st = buf.viewStates[viewName];
+			view.scrollLine = st.scrollLine || 1;
+			view.scrollX = st.scrollX || 0.0;
+			if(st.cursors && #st.cursors > 0) {
+				view.cursors = {};
+				for(i = 1; #st.cursors; 1) {
+					var c = st.cursors[i];
+					_table.push(view.cursors, { anchor = c.anchor; caret = c.caret; wantCol = c.wantCol || 0 });
+				}
+				view.clampCursors();
+			}
+			if(st.foldedLines) {
+				for(k, v in st.foldedLines) view.foldedLines[k] = v;
+			}
+		}
+		return true;
+	};
+
+	// 移动到另一视图
+	moveToOtherView = function() {
+		var srcName = this.activeViewName;
+		var dstName = (srcName == "main") ? "sub" : "main";
+		var srcTabs = (srcName == "main") ? this.mainTabs : this.subTabs;
+		var dstTabs = (dstName == "main") ? this.mainTabs : this.subTabs;
+		var srcIdx = (srcName == "main") ? this.mainActiveIdx : this.subActiveIdx;
+		if(srcIdx < 1 || srcIdx > #srcTabs) return false;
+
+		var buf = _table.remove(srcTabs, srcIdx);
+		_table.push(dstTabs, buf);
+		this.splitVisible = (#this.subTabs > 0);
+		this.activateTab(dstName, #dstTabs);
+		if(#srcTabs > 0) {
+			var nextIdx = ..math.min(srcIdx, #srcTabs);
+			if(srcName == "main") { this.mainActiveIdx = nextIdx; this.mainView.setDocument(srcTabs[nextIdx].doc); }
+			else { this.subActiveIdx = nextIdx; this.subView.setDocument(srcTabs[nextIdx].doc); }
+		} else {
+			if(srcName == "main") { this.mainActiveIdx = 0; this.mainView.setDocument(..ditnotepad.core.PieceTree("")); }
+			else { this.subActiveIdx = 0; this.subView.setDocument(..ditnotepad.core.PieceTree("")); }
+		}
+		return true;
+	};
+
+	closeTab = function(viewName, idx) {
+		var tabs = (viewName == "sub") ? this.subTabs : this.mainTabs;
+		if(idx < 1 || idx > #tabs) return false;
+		var buf = _table.remove(tabs, idx);
+		var stillOpen = false;
+		for(i = 1; #this.mainTabs; 1) { if(this.mainTabs[i] == buf) stillOpen = true; }
+		for(i = 1; #this.subTabs; 1) { if(this.subTabs[i] == buf) stillOpen = true; }
+		if(!stillOpen) this.fileManager.closeBuffer(buf);
+
+		if(viewName == "sub") {
+			if(#this.subTabs == 0) {
+				this.subActiveIdx = 0;
+				this.splitVisible = false;
+				this.activeViewName = "main";
+			} else {
+				this.activateTab("sub", ..math.min(idx, #this.subTabs));
+			}
+		} else {
+			if(#this.mainTabs == 0) {
+				this.mainActiveIdx = 0;
+				this.mainView.setDocument(..ditnotepad.core.PieceTree(""));
+			} else {
+				this.activateTab("main", ..math.min(idx, #this.mainTabs));
+			}
+		}
+		return true;
+	};
+
+	// 克隆到另一视图（两视图共享同一个 PieceTree 文档，编辑实时双向同步！）
+	cloneToOtherView = function() {
+		var buf = this.getActiveBuffer();
+		if(!buf) return false;
+		var dstName = (this.activeViewName == "main") ? "sub" : "main";
+		var dstTabs = (dstName == "main") ? this.mainTabs : this.subTabs;
+		for(i = 1; #dstTabs; 1) {
+			if(dstTabs[i] == buf) {
+				this.splitVisible = true;
+				this.activateTab(dstName, i);
+				return true;
+			}
+		}
+		_table.push(dstTabs, buf);
+		this.splitVisible = true;
+		this.activateTab(dstName, #dstTabs);
+		return true;
+	};
+
+	rotateSplit = function() {
+		this.splitOrientation = (this.splitOrientation == "vertical") ? "horizontal" : "vertical";
+	};
+
+	// 同步垂直/水平滚动与缩放
+	scrollActiveView = function(deltaLines, deltaX) {
+		var av = this.getActiveView();
+		var other = (av == this.mainView) ? this.subView : this.mainView;
+		if(deltaLines) {
+			var lc = av.doc.lineCount();
+			av.scrollLine = ..math.max(1, ..math.min(lc, av.scrollLine + deltaLines));
+			if(this.splitVisible && this.syncScrollV) {
+				other.scrollLine = ..math.max(1, ..math.min(other.doc.lineCount(), other.scrollLine + deltaLines));
+			}
+		}
+		if(deltaX) {
+			av.scrollX = ..math.max(0.0, av.scrollX + deltaX);
+			if(this.splitVisible && this.syncScrollH) {
+				other.scrollX = ..math.max(0.0, other.scrollX + deltaX);
+			}
+		}
+	};
+
+	applyZoom = function(delta) {
+		var av = this.getActiveView();
+		if(delta == 0) av.zoomReset();
+		else av.zoomLevel = ..math.max(-10, ..math.min(20, av.zoomLevel + delta));
+		if(this.splitVisible && this.syncZoom) {
+			var other = (av == this.mainView) ? this.subView : this.mainView;
+			other.zoomLevel = av.zoomLevel;
+		}
+	};
+
+	// 标签操作：固定、颜色、重排、10 种排序
+	togglePinTab = function(buf) {
+		buf = buf || this.getActiveBuffer();
+		if(!buf) return false;
+		buf.pinned = !buf.pinned;
+		return buf.pinned;
+	};
+
+	setTabColor = function(colorIdx, buf) {
+		buf = buf || this.getActiveBuffer();
+		if(!buf) return false;
+		buf.tabColor = ..math.max(0, ..math.min(5, colorIdx || 0));
+		return true;
+	};
+
+	// 10 种 Notepad++ 标签排序：name/path/type/length/mtime × asc/desc（固定标签置前）
+	sortTabs = function(by, desc) {
+		var tabs = this.getActiveTabs();
+		var activeBuf = this.getActiveBuffer();
+		var getExt = function(b) {
+			var dot = _string.lastIndexAny(b.title || "", ".");
+			return dot ? _string.lower(_string.slice(b.title, dot + 1)) : "";
+		};
+		_table.sort(tabs, function(b) {
+			if(owner.pinned != b.pinned) return owner.pinned;
+			var ka, kb;
+			if(by == "path") { ka = _string.lower(owner.filePath || owner.title); kb = _string.lower(b.filePath || b.title); }
+			elseif(by == "type") { ka = getExt(owner); kb = getExt(b); }
+			elseif(by == "length") { ka = owner.doc.length(); kb = b.doc.length(); }
+			elseif(by == "mtime") { ka = owner.lastModTime || 0; kb = b.lastModTime || 0; }
+			else { ka = _string.lower(owner.title || ""); kb = _string.lower(b.title || ""); }
+			if(ka == kb) return owner.id < b.id;
+			return desc ? (ka > kb) : (ka < kb);
+		});
+		for(i = 1; #tabs; 1) {
+			if(tabs[i] == activeBuf) {
+				if(this.activeViewName == "sub") this.subActiveIdx = i;
+				else this.mainActiveIdx = i;
+				break;
+			}
+		}
+	};
+
+	// 计算 Notepad++ 6 段状态栏
+	getStatusBarParts = function() {
+		var buf = this.getActiveBuffer();
+		var view = this.getActiveView();
+		if(!buf || !view) return { "Plain Text"; "length: 0 lines: 0"; "Ln: 1 Col: 1 Pos: 1"; "Windows (CR LF)"; "UTF-8"; "INS" };
+		var st = view.getCaretStatus();
+		var posStr = "Ln: " ++ tostring(st.line) ++ "  Col: " ++ tostring(st.col)
+			++ "  Pos: " ++ tostring(st.pos + 1);
+		if(st.selBytes > 0) {
+			posStr = posStr ++ "  Sel: " ++ tostring(st.selBytes) ++ " | " ++ tostring(st.selLines);
+		}
+		return {
+			buf.doc.lang || "plain";
+			"length: " ++ tostring(buf.doc.length()) ++ "  lines: " ++ tostring(buf.doc.lineCount());
+			posStr;
+			_enc.eolName(buf.doc.eol);
+			_enc.getDisplayName(buf.doc.encoding);
+			buf.doc.readOnly ? "RO" : (view.overwriteMode ? "OVR" : "INS");
+		};
+	};
+
+	// 文档摘要（对标 IDM_VIEW_SUMMARY）
+	getDocumentSummary = function(buf) {
+		buf = buf || this.getActiveBuffer();
+		if(!buf) return null;
+		var txt = buf.doc.getText();
+		var words = 0;
+		for w in _string.gmatch(txt, "\w+") words += 1;
+		var chars = ..ditnotepad.core.utf8CharLen(txt);
+		var charsNoWs = ..ditnotepad.core.utf8CharLen(_string.replace(txt, "\s+", ""));
+		return {
+			title = buf.title;
+			path = (buf.filePath && #buf.filePath > 0) ? buf.filePath : buf.title;
+			filePath = buf.filePath;
+			bytes = #txt;
+			chars = chars;
+			charsNoWs = charsNoWs;
+			lines = buf.doc.lineCount();
+			words = words;
+			encoding = _enc.getDisplayName(buf.doc.encoding);
+			eol = _enc.eolName(buf.doc.eol);
+			lang = buf.doc.lang;
+		};
+	};
+}

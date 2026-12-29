@@ -1,0 +1,339 @@
+// lib/ditnotepad/ui/theme_manager.aardio
+// 完整兼容 Notepad++ 22 套 XML 主题与 stylers.model.xml（53 全局样式 + 93 词法样式）
+
+import ditnotepad.d2d.com_vtable;
+
+namespace ditnotepad.ui;
+
+var _string = ..string;
+var _table = ..table;
+var _cv = ..ditnotepad.d2d.com_vtable;
+
+var _parseAttr = function(tag, name) {
+	var pat = name ++ '="([^"]*)"';
+	var v = _string.match(tag, pat);
+	return v;
+};
+
+var _defaultDarkPalette = function() {
+	return {
+		name = "DarkModeDefault";
+		isDark = true;
+		bg = 0xFF1E1E1E;
+		fg = 0xFFDCDCDC;
+		gutterBg = 0xFF252526;
+		gutterFg = 0xFF858585;
+		gutterBorder = 0xFF333337;
+		currentLineBg = 0xFF2A2D2E;
+		selectionBg = 0xFF264F78;
+		caret = 0xFFAEAFAD;
+		tabBarBg = 0xFF252526;
+		tabActiveBg = 0xFF1E1E1E;
+		tabInactiveBg = 0xFF2D2D30;
+		tabBorder = 0xFF3E3E42;
+		statusBarBg = 0xFF007ACC;
+		statusBarFg = 0xFFFFFFFF;
+		panelBg = 0xFF252526;
+		accent = 0xFF007ACC;
+		indentGuide = 0xFF404040;
+		whitespace = 0xFF555555;
+		foldMargin = 0xFF252526;
+		changeUnsaved = 0xFFE2C08D;
+		changeSaved = 0xFF73C991;
+		bookmark = 0xFF4FC1FF;
+		smartHighlight = 0x6626A69A;
+		findMark = 0x77FF6B6B;
+		tokenColors = {
+			0x664EC9B0; // Style 1
+			0x66DCDCAA; // Style 2
+			0x66CE9178; // Style 3
+			0x66C586C0; // Style 4
+			0x66569CD6; // Style 5
+		};
+		tabColors = {
+			0xFF5A3232; // Color 1
+			0xFF324F32; // Color 2
+			0xFF2C4266; // Color 3
+			0xFF5A4E28; // Color 4
+			0xFF4B325A; // Color 5
+		};
+		syntax = {
+			keyword = 0xFF569CD6;
+			keyword2 = 0xFF4EC9B0;
+			str = 0xFFCE9178;
+			comment = 0xFF6A9955;
+			number = 0xFFB5CEA8;
+			operator = 0xFFD4D4D4;
+			typeName = 0xFF4EC9B0;
+			funcName = 0xFFDCDCAA;
+			preproc = 0xFFC586C0;
+			tag = 0xFF569CD6;
+			attr = 0xFF9CDCFE;
+			error = 0xFFF44747;
+		};
+		globalStyles = {};
+		lexerStyles = {};
+	};
+};
+
+var _defaultLightPalette = function() {
+	var p = _defaultDarkPalette();
+	p.name = "Default (stylers.xml)";
+	p.isDark = false;
+	p.bg = 0xFFFFFFFF;
+	p.fg = 0xFF1E1E1E;
+	p.gutterBg = 0xFFF3F3F3;
+	p.gutterFg = 0xFF6E7681;
+	p.gutterBorder = 0xFFDADADA;
+	p.currentLineBg = 0xFFE8F2FE;
+	p.selectionBg = 0xFFADD6FF;
+	p.caret = 0xFF000000;
+	p.tabBarBg = 0xFFECECEC;
+	p.tabActiveBg = 0xFFFFFFFF;
+	p.tabInactiveBg = 0xFFE1E1E1;
+	p.tabBorder = 0xFFCCCCCC;
+	p.statusBarBg = 0xFF007ACC;
+	p.statusBarFg = 0xFFFFFFFF;
+	p.panelBg = 0xFFF5F5F5;
+	p.indentGuide = 0xFFD3D3D3;
+	p.whitespace = 0xFFB0B0B0;
+	p.foldMargin = 0xFFF3F3F3;
+	p.tabColors = {
+		0xFFFFD6D6; 0xFFD6F5D6; 0xFFD6E4FF; 0xFFFFF3CC; 0xFFEBD6FF;
+	};
+	p.syntax = {
+		keyword = 0xFF0000FF;
+		keyword2 = 0xFF8000FF;
+		str = 0xFFA31515;
+		comment = 0xFF008000;
+		number = 0xFF098658;
+		operator = 0xFF000000;
+		typeName = 0xFF267F99;
+		funcName = 0xFF795E26;
+		preproc = 0xFFAF00DB;
+		tag = 0xFF800000;
+		attr = 0xFFFF0000;
+		error = 0xFFCD3131;
+	};
+	return p;
+};
+
+var _luminance = function(argb) {
+	var r = ((argb >> 16) & 0xFF) / 255.0;
+	var g = ((argb >> 8) & 0xFF) / 255.0;
+	var b = (argb & 0xFF) / 255.0;
+	return 0.299 * r + 0.587 * g + 0.114 * b;
+};
+
+var _sliceBetween = function(s, openTag, closeTag) {
+	var i, j = _string.indexOf(s, openTag);
+	if(!i) return null;
+	var k = _string.indexOf(s, closeTag, j + 1);
+	if(!k) return null;
+	return _string.slice(s, j + 1, k - 1);
+};
+
+// 解析 Notepad++ 主题 XML（themes/*.xml 或 stylers.model.xml）
+var _parseNppThemeXml = function(xmlText, themeName) {
+	var pal = _defaultDarkPalette();
+	pal.name = themeName || "Custom";
+	pal.globalStyles = {};
+	pal.lexerStyles = {};
+
+	if(!xmlText || #xmlText == 0) return pal;
+
+	// 1. 解析 <GlobalStyles> 内的所有 <WidgetStyle ... />（转义 \< \> 避免 aardio 分组元字符）
+	var gsBlock = _sliceBetween(xmlText, "<GlobalStyles>", "</GlobalStyles>");
+	if(gsBlock) {
+		for tag in _string.gmatch(gsBlock, "\<WidgetStyle\s+([^>]+)\>") {
+			var nm = _parseAttr(tag, "name");
+			if(nm) {
+				var fg = _parseAttr(tag, "fgColor");
+				var bg = _parseAttr(tag, "bgColor");
+				var fontName = _parseAttr(tag, "fontName");
+				var fontSize = ..tonumber(_parseAttr(tag, "fontSize") || "");
+				var fontStyle = ..tonumber(_parseAttr(tag, "fontStyle") || "0") || 0;
+				pal.globalStyles[nm] = {
+					name = nm;
+					fg = (fg && #fg >= 6) ? _cv.nppHex(fg) : null;
+					bg = (bg && #bg >= 6) ? _cv.nppHex(bg) : null;
+					fontName = fontName;
+					fontSize = fontSize;
+					fontStyle = fontStyle;
+				};
+			}
+		}
+	}
+
+	// 2. 映射常用全局样式到 D2D 调色板
+	var defStyle = pal.globalStyles["Default Style"];
+	if(defStyle) {
+		if(defStyle.bg) pal.bg = defStyle.bg;
+		if(defStyle.fg) pal.fg = defStyle.fg;
+	}
+	pal.isDark = (_luminance(pal.bg) < 0.45);
+	if(!pal.isDark) {
+		// 浅色主题的 UI 衍生色适配
+		pal.tabBarBg = 0xFFECECEC;
+		pal.tabActiveBg = pal.bg;
+		pal.tabInactiveBg = 0xFFE0E0E0;
+		pal.tabBorder = 0xFFCCCCCC;
+		pal.panelBg = 0xFFF4F4F4;
+		pal.tabColors = { 0xFFFFD6D6; 0xFFD6F5D6; 0xFFD6E4FF; 0xFFFFF3CC; 0xFFEBD6FF };
+	}
+
+	var lnStyle = pal.globalStyles["Line number margin"];
+	if(lnStyle) {
+		if(lnStyle.bg) pal.gutterBg = lnStyle.bg;
+		if(lnStyle.fg) pal.gutterFg = lnStyle.fg;
+	}
+	var curLine = pal.globalStyles["Current line background colour"];
+	if(curLine && curLine.bg) pal.currentLineBg = curLine.bg;
+	var selStyle = pal.globalStyles["Selected text colour"];
+	if(selStyle && selStyle.bg) pal.selectionBg = selStyle.bg;
+	var caretStyle = pal.globalStyles["Caret colour"];
+	if(caretStyle && caretStyle.fg) pal.caret = caretStyle.fg;
+	var igStyle = pal.globalStyles["Indent guideline style"];
+	if(igStyle && igStyle.fg) pal.indentGuide = igStyle.fg;
+	var wsStyle = pal.globalStyles["White space symbol"];
+	if(wsStyle && wsStyle.fg) pal.whitespace = wsStyle.fg;
+	var foldStyle = pal.globalStyles["Fold margin"];
+	if(foldStyle && foldStyle.bg) pal.foldMargin = foldStyle.bg;
+	var smartStyle = pal.globalStyles["Smart HighLighting"];
+	if(smartStyle && smartStyle.bg) pal.smartHighlight = _cv.withAlpha(smartStyle.bg, 0.42);
+	var findStyle = pal.globalStyles["Find Mark Style"];
+	if(findStyle && findStyle.bg) pal.findMark = _cv.withAlpha(findStyle.bg, 0.48);
+
+	for(i = 1; 5; 1) {
+		var ms = pal.globalStyles["Mark Style " ++ tostring(i)];
+		if(ms && ms.bg) pal.tokenColors[i] = _cv.withAlpha(ms.bg, 0.42);
+	}
+
+	// 3. 解析 <LexerStyles> 中的 <LexerType> 及其 <WordsStyle>（跨行安全扫描，跳过自闭合）
+	var lsBlock = _sliceBetween(xmlText, "<LexerStyles>", "</LexerStyles>");
+	if(lsBlock) {
+		var pos = 1;
+		while(true) {
+			var s, e = _string.indexOf(lsBlock, "<LexerType ", pos);
+			if(!s) break;
+			var gt = _string.indexOf(lsBlock, ">", e + 1);
+			if(!gt) break;
+			if(gt > 1 && lsBlock[gt - 1] == '/'#) {
+				pos = gt + 1;
+				continue;
+			}
+			var closeStart, closeEnd = _string.indexOf(lsBlock, "</LexerType>", gt + 1);
+			if(!closeStart) break;
+			var attrs = _string.slice(lsBlock, e + 1, gt - 1);
+			var body = _string.slice(lsBlock, gt + 1, closeStart - 1);
+			var lname = _parseAttr(attrs, "name");
+			if(lname) {
+				var styles = {};
+				for wtag in _string.gmatch(body, "\<WordsStyle\s+([^>]+)\>") {
+					var wn = _parseAttr(wtag, "name");
+					var wid = ..tonumber(_parseAttr(wtag, "styleID") || "");
+					var wfg = _parseAttr(wtag, "fgColor");
+					var wbg = _parseAttr(wtag, "bgColor");
+					var wst = ..tonumber(_parseAttr(wtag, "fontStyle") || "0") || 0;
+					if(wn) {
+						styles[wn] = {
+							id = wid;
+							fg = (wfg && #wfg >= 6) ? _cv.nppHex(wfg) : null;
+							bg = (wbg && #wbg >= 6) ? _cv.nppHex(wbg) : null;
+							fontStyle = wst;
+						};
+					}
+				}
+				pal.lexerStyles[lname] = styles;
+			}
+			pos = closeEnd + 1;
+		}
+	}
+
+	// 从 cpp/javascript/xml 词法器映射通用语义颜色（保证任意 N++ 主题对内置词法器开箱即美）
+	var cpp = pal.lexerStyles["cpp"] || pal.lexerStyles["c"] || pal.lexerStyles["javascript"];
+	if(cpp) {
+		var pick = function(keys) {
+			for(i = 1; #keys; 1) {
+				var st = cpp[keys[i]];
+				if(st && st.fg) return st.fg;
+			}
+			return null;
+		};
+		pal.syntax.keyword  = pick({ "INSTRUCTION WORD"; "KEYWORD" }) || pal.syntax.keyword;
+		pal.syntax.typeName = pick({ "TYPE WORD"; "KEYWORD2" }) || pal.syntax.typeName;
+		pal.syntax.str      = pick({ "STRING"; "DOUBLE STRING"; "CHARACTER" }) || pal.syntax.str;
+		pal.syntax.comment  = pick({ "COMMENT LINE"; "COMMENT"; "COMMENT DOC" }) || pal.syntax.comment;
+		pal.syntax.number   = pick({ "NUMBER" }) || pal.syntax.number;
+		pal.syntax.operator = pick({ "OPERATOR" }) || pal.syntax.operator;
+		pal.syntax.preproc  = pick({ "PREPROCESSOR" }) || pal.syntax.preproc;
+	}
+	var xmlSt = pal.lexerStyles["xml"] || pal.lexerStyles["html"];
+	if(xmlSt) {
+		if(xmlSt["TAG"] && xmlSt["TAG"].fg) pal.syntax.tag = xmlSt["TAG"].fg;
+		if(xmlSt["ATTRIBUTE"] && xmlSt["ATTRIBUTE"].fg) pal.syntax.attr = xmlSt["ATTRIBUTE"].fg;
+	}
+	return pal;
+};
+
+class ThemeManager {
+	ctor() {
+		this.themes = {};
+		this.themeNames = {};
+		this.current = _defaultDarkPalette();
+		this.version = 1;
+		this.globalOverride = {
+			fg = false; bg = false; font = false; fontSize = false;
+			bold = false; italic = false; underline = false;
+		};
+		this.themes["DarkModeDefault"] = this.current;
+		this.themes["Default (stylers.xml)"] = _defaultLightPalette();
+		_table.push(this.themeNames, "DarkModeDefault");
+		_table.push(this.themeNames, "Default (stylers.xml)");
+	};
+
+	loadThemeFile = function(xmlPath, customName) {
+		if(!xmlPath || !..io.exist(xmlPath)) return null, "file not found";
+		var content = ..string.load(xmlPath);
+		if(!content) return null, "failed to read";
+		var sp = ..io.splitpath(xmlPath);
+		var name = customName || (sp ? sp.name : "Custom");
+		var pal = _parseNppThemeXml(content, name);
+		if(!this.themes[name]) _table.push(this.themeNames, name);
+		this.themes[name] = pal;
+		return pal;
+	};
+
+	loadThemesFromDir = function(dirPath) {
+		if(!dirPath || !..io.exist(dirPath)) return 0;
+		import fsys;
+		var loaded = 0;
+		fsys.enum(dirPath, "*.xml", function(dir, filename, fullpath) {
+			if(fullpath) {
+				var pal = this.loadThemeFile(fullpath);
+				if(pal) loaded += 1;
+			}
+		}, false);
+		return loaded;
+	};
+
+	setTheme = function(name) {
+		var pal = this.themes[name];
+		if(!pal) return false;
+		this.current = pal;
+		this.version += 1;
+		return true;
+	};
+
+	getTheme = function() {
+		return this.current;
+	};
+
+	listThemes = function() {
+		return this.themeNames;
+	};
+}
+
+parseNppThemeXml = _parseNppThemeXml;
+defaultDark = _defaultDarkPalette;
+defaultLight = _defaultLightPalette;

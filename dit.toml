@@ -1,0 +1,10 @@
+[project]
+name = "DitNotepad"
+version = "0.4.0"
+lang = "aardio"
+entry = "main.aardio"
+description = "Direct2D/DirectWrite GPU-accelerated Notepad++ compatible editor written in pure DIT aardio"
+
+[build]
+target = "win-x64-jit"
+gui = true

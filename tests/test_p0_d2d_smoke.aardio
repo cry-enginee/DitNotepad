@@ -1,0 +1,77 @@
+// tests/test_p0_d2d_smoke.aardio
+// P0 双架构 Direct2D + DirectWrite 渲染、资源池上界、设备丢失重建、HitTest、RTL 与离屏层测试
+
+import win.ui;
+import ditnotepad.d2d.d2d1;
+import ditnotepad.d2d.com_vtable;
+
+var assert = function(cond, msg) {
+	if(!cond) error("ASSERT FAILED: " ++ tostring(msg), 2);
+};
+
+var arch = ditnotepad.d2d.com_vtable.is64 ? "x64" : "x86";
+var frm = win.form(text="DitNotepad P0 D2D Smoke"; right=800; bottom=500);
+var r, err = ditnotepad.d2d.D2DRenderer(frm.hwnd, 800, 500);
+assert(r != null, "[" ++ arch ++ "] D2DRenderer init: " ++ tostring(err));
+
+var dpiX, dpiY = r.getDesktopDpi();
+assert(dpiX >= 96.0 && dpiY >= 96.0, "valid desktop DPI");
+
+// 中英混排测量与 HitTest 精准往返
+var wEn, hEn = r.dwrite.measureText("Hello DitNotepad D2D", "Consolas", 14.0, 400);
+var wCn, hCn = r.dwrite.measureText("中文亚像素排版测试 🚀", "Segoe UI", 14.0, 400);
+assert(wEn > 80 && hEn > 10, "English measureText");
+assert(wCn > 80 && hCn > 10, "Chinese+Emoji measureText");
+
+var tf = r.dwrite.getTextFormat("Consolas", 14.0, 400, 0, 1, 0, 0, 0);
+var tl = r.dwrite.createLayout("function main() { return 42; }", tf, 2000, 100);
+assert(tl != null, "createLayout");
+tl.setUnderline(true, 0, 8);
+var px, py = tl.hitTestTextPosition(9, false);
+assert(px > 40, "hitTestTextPosition x > 40");
+var hm = tl.hitTestPoint(px + 2, 6);
+assert(hm != null && hm.textPosition == 9, "hitTestPoint roundtrip pos=9");
+tl.release();
+
+// RTL DirectWrite 文本格式创建测试
+var tfRtl = r.dwrite.getTextFormat("Segoe UI", 14.0, 400, 0, 1, 0, 0, 1/*RTL*/);
+assert(tfRtl != null, "RTL TextFormat");
+
+// 离屏 GPU 图层（Document Map 底层）
+var off = r.createOffscreenLayer(120, 400);
+assert(off != null, "createOffscreenLayer");
+off.beginDraw(0xFF1E1E1E);
+off.fillRect(4, 4, 80, 3, 0xFF569CD6);
+off.fillRect(4, 10, 60, 3, 0xFFCE9178);
+assert(off.endDraw(), "offscreen endDraw");
+
+// 连续 1000 帧绘制 + Brush Pool 上界检查
+var colors = { 0xFF1E1E1E; 0xFF252526; 0xFF569CD6; 0xFFCE9178; 0xFFD4D4D4; 0xFF007ACC };
+for(frame = 1; 1000; 1) {
+	assert(r.beginDraw(), "beginDraw frame " ++ tostring(frame));
+	r.clear(0xFF1E1E1E);
+	r.fillRect(0, 0, 56, 500, 0xFF252526);
+	r.fillRoundedRect(64, 16, 480, 32, 4, colors[(frame % 6) + 1]);
+	r.drawLine(56, 0, 56, 500, 0xFF3E3E42, 1.0);
+	r.drawBitmap(off.pBitmap, 680, 0, 120, 400, 1.0);
+	if(frame <= 5 || frame == 1000) {
+		r.drawText("DitNotepad [" ++ arch ++ "] Frame #" ++ tostring(frame) ++ " 中文OK", 72, 22, 420, 24, 0xFFD4D4D4, "Segoe UI", 13.0, 400, 0, 0, 2, true);
+	}
+	var okEnd, hrEnd = r.endDraw();
+	assert(okEnd, "endDraw frame " ++ tostring(frame) ++ " hr=" ++ tostring(hrEnd));
+}
+assert(r.brushCount <= 16, "brush pool bounded: " ++ tostring(r.brushCount));
+
+// 模拟设备丢失重建
+off.release();
+assert(r.simulateDeviceLost(), "simulateDeviceLost recreate");
+assert(r.beginDraw(), "beginDraw after device lost");
+r.clear(0xFF1E1E1E);
+var okAfter = r.endDraw();
+assert(okAfter, "endDraw after device lost");
+
+assert(r.resize(1024, 640), "resize");
+r.release();
+frm.close();
+
+io.print("[PASS] test_p0_d2d_smoke (" ++ arch ++ "): 1000 frames + DeviceLost + HitTest + RTL + Offscreen OK");

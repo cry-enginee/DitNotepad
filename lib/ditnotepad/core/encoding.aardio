@@ -1,0 +1,437 @@
+// lib/ditnotepad/core/encoding.aardio
+// 完整字符集编码系统（5 大核心编码 + 16 地区 46+ 代码页）+ 编码自动探测 + EOL 转换
+
+namespace ditnotepad.core.encoding;
+
+var _raw = ..raw;
+var _string = ..string;
+var _table = ..table;
+var _k32 = _raw.loadDll("kernel32.dll");
+
+var _apiMB2WC = _k32.api("MultiByteToWideChar", "int(INT cp, INT flags, pointer mb, int cbMb, pointer wc, int cchWc)");
+var _apiWC2MB = _k32.api("WideCharToMultiByte", "int(INT cp, INT flags, pointer wc, int cchWc, pointer mb, int cbMb, pointer defChar, pointer usedDef)");
+var _apiGetACP = _k32.api("GetACP", "INT()");
+
+// Notepad++ EncodingMapper 16 地区 46+ 完整代码页目录
+CODEPAGE_GROUPS = {
+	{ group = "Arabic"; items = {
+		{ id = "cp1256"; cp = 1256; label = "Windows-1256" };
+		{ id = "iso8859_6"; cp = 28596; label = "ISO 8859-6" };
+		{ id = "oem720"; cp = 720; label = "OEM 720" };
+	}};
+	{ group = "Baltic"; items = {
+		{ id = "cp1257"; cp = 1257; label = "Windows-1257" };
+		{ id = "iso8859_4"; cp = 28594; label = "ISO 8859-4" };
+		{ id = "iso8859_13"; cp = 28603; label = "ISO 8859-13" };
+		{ id = "oem775"; cp = 775; label = "OEM 775" };
+	}};
+	{ group = "Celtic"; items = {
+		{ id = "iso8859_14"; cp = 28604; label = "ISO 8859-14" };
+	}};
+	{ group = "Central European"; items = {
+		{ id = "cp1250"; cp = 1250; label = "Windows-1250" };
+		{ id = "iso8859_2"; cp = 28592; label = "ISO 8859-2" };
+		{ id = "oem852"; cp = 852; label = "OEM 852" };
+	}};
+	{ group = "Chinese"; items = {
+		{ id = "gb2312"; cp = 936; label = "GB2312 / GBK (CP936)" };
+		{ id = "gb18030"; cp = 54936; label = "GB18030 (CP54936)" };
+		{ id = "big5"; cp = 950; label = "Big5 (Traditional)" };
+	}};
+	{ group = "Cyrillic"; items = {
+		{ id = "cp1251"; cp = 1251; label = "Windows-1251" };
+		{ id = "iso8859_5"; cp = 28595; label = "ISO 8859-5" };
+		{ id = "koi8_r"; cp = 20866; label = "KOI8-R" };
+		{ id = "koi8_u"; cp = 21866; label = "KOI8-U" };
+		{ id = "mac_cyr"; cp = 10007; label = "Macintosh Cyrillic" };
+		{ id = "oem855"; cp = 855; label = "OEM 855" };
+		{ id = "oem866"; cp = 866; label = "OEM 866" };
+	}};
+	{ group = "Eastern European"; items = {
+		{ id = "iso8859_16"; cp = 28606; label = "ISO 8859-16" };
+	}};
+	{ group = "Greek"; items = {
+		{ id = "cp1253"; cp = 1253; label = "Windows-1253" };
+		{ id = "iso8859_7"; cp = 28597; label = "ISO 8859-7" };
+		{ id = "oem737"; cp = 737; label = "OEM 737" };
+		{ id = "oem869"; cp = 869; label = "OEM 869" };
+	}};
+	{ group = "Hebrew"; items = {
+		{ id = "cp1255"; cp = 1255; label = "Windows-1255" };
+		{ id = "iso8859_8"; cp = 28598; label = "ISO 8859-8" };
+		{ id = "oem862"; cp = 862; label = "OEM 862" };
+	}};
+	{ group = "Japanese"; items = {
+		{ id = "shift_jis"; cp = 932; label = "Shift-JIS (CP932)" };
+	}};
+	{ group = "Korean"; items = {
+		{ id = "cp949"; cp = 949; label = "Windows-949" };
+		{ id = "euc_kr"; cp = 51949; label = "EUC-KR" };
+	}};
+	{ group = "North European"; items = {
+		{ id = "oem861"; cp = 861; label = "OEM 861 (Icelandic)" };
+		{ id = "oem865"; cp = 865; label = "OEM 865 (Nordic)" };
+	}};
+	{ group = "Thai"; items = {
+		{ id = "tis620"; cp = 874; label = "TIS-620 / Windows-874" };
+	}};
+	{ group = "Turkish"; items = {
+		{ id = "cp1254"; cp = 1254; label = "Windows-1254" };
+		{ id = "iso8859_3"; cp = 28593; label = "ISO 8859-3" };
+		{ id = "iso8859_9"; cp = 28599; label = "ISO 8859-9" };
+		{ id = "oem857"; cp = 857; label = "OEM 857" };
+	}};
+	{ group = "Western European"; items = {
+		{ id = "cp1252"; cp = 1252; label = "Windows-1252" };
+		{ id = "iso8859_1"; cp = 28591; label = "ISO 8859-1" };
+		{ id = "iso8859_15"; cp = 28605; label = "ISO 8859-15" };
+		{ id = "oem850"; cp = 850; label = "OEM 850" };
+		{ id = "oem858"; cp = 858; label = "OEM 858" };
+		{ id = "oem860"; cp = 860; label = "OEM 860 (Portuguese)" };
+		{ id = "oem863"; cp = 863; label = "OEM 863 (French)" };
+		{ id = "oem_us"; cp = 437; label = "OEM-US (CP437)" };
+	}};
+	{ group = "Vietnamese"; items = {
+		{ id = "cp1258"; cp = 1258; label = "Windows-1258" };
+	}};
+};
+
+var _idToCp = {
+	utf8 = 65001;
+	utf8_bom = 65001;
+	utf16_le = 1200;
+	utf16_be = 1201;
+	ansi = 0;
+};
+var _idToLabel = {
+	utf8 = "UTF-8";
+	utf8_bom = "UTF-8-BOM";
+	utf16_le = "UTF-16 LE BOM";
+	utf16_be = "UTF-16 BE BOM";
+	ansi = "ANSI";
+};
+var _cpToId = {};
+
+for(i = 1; #CODEPAGE_GROUPS; 1) {
+	var grp = CODEPAGE_GROUPS[i].items;
+	for(j = 1; #grp; 1) {
+		var it = grp[j];
+		_idToCp[it.id] = it.cp;
+		_idToLabel[it.id] = it.label;
+		_cpToId[it.cp] = it.id;
+	}
+}
+
+getSystemAnsiCp = function() {
+	return _apiGetACP() || 1252;
+};
+
+getCodepage = function(encId) {
+	if(!encId || encId == "ansi") return getSystemAnsiCp();
+	if(..type(encId) == "number") return encId;
+	return _idToCp[encId] || getSystemAnsiCp();
+};
+
+getDisplayName = function(encId) {
+	if(!encId) return "UTF-8";
+	return _idToLabel[encId] || tostring(encId);
+};
+
+allCodepages = function() {
+	var list = {};
+	for(i = 1; #CODEPAGE_GROUPS; 1) {
+		var grp = CODEPAGE_GROUPS[i];
+		for(j = 1; #grp.items; 1) {
+			_table.push(list, grp.items[j]);
+		}
+	}
+	return list;
+};
+
+// 严格 UTF-8 合法性验证（P0-11 修复：maxScan 截断边界自动退避跨边界多字节序列）
+validateUtf8 = function(rawBytes, maxScan) {
+	if(!rawBytes || #rawBytes == 0) return true, false;
+	var fullN = #rawBytes;
+	var n = fullN;
+	if(maxScan && n > maxScan) {
+		n = maxScan;
+		// 退避跨 maxScan 边界被切开的多字节尾部（最多 3 字节）
+		var back = 0;
+		while(n > 0 && back < 3 && (rawBytes[n] & 0xC0) == 0x80) {
+			n -= 1;
+			back += 1;
+		}
+		if(n > 0 && rawBytes[n] >= 0xC0) {
+			var need = (rawBytes[n] >= 0xF0) ? 4 : ((rawBytes[n] >= 0xE0) ? 3 : 2);
+			if(n + need - 1 > maxScan) n -= 1;
+		}
+	}
+	var i = 1;
+	var hasNonAscii = false;
+	while(i <= n) {
+		var b = rawBytes[i];
+		if(b < 0x80) {
+			i += 1;
+		} elseif(b >= 0xC2 && b <= 0xDF) {
+			if(i + 1 > n) return false, true;
+			var b2 = rawBytes[i + 1];
+			if((b2 & 0xC0) != 0x80) return false, true;
+			hasNonAscii = true;
+			i += 2;
+		} elseif(b >= 0xE0 && b <= 0xEF) {
+			if(i + 2 > n) return false, true;
+			var b2 = rawBytes[i + 1];
+			var b3 = rawBytes[i + 2];
+			if((b2 & 0xC0) != 0x80 || (b3 & 0xC0) != 0x80) return false, true;
+			if(b == 0xE0 && b2 < 0xA0) return false, true; // overlong
+			if(b == 0xED && b2 >= 0xA0) return false, true; // surrogate
+			hasNonAscii = true;
+			i += 3;
+		} elseif(b >= 0xF0 && b <= 0xF4) {
+			if(i + 3 > n) return false, true;
+			var b2 = rawBytes[i + 1];
+			var b3 = rawBytes[i + 2];
+			var b4 = rawBytes[i + 3];
+			if((b2 & 0xC0) != 0x80 || (b3 & 0xC0) != 0x80 || (b4 & 0xC0) != 0x80) return false, true;
+			if(b == 0xF0 && b2 < 0x90) return false, true;
+			if(b == 0xF4 && b2 >= 0x90) return false, true;
+			hasNonAscii = true;
+			i += 4;
+		} else {
+			return false, true;
+		}
+	}
+	return true, hasNonAscii;
+};
+
+// 统计探测常见非 UTF-8 编码（GBK/GB18030, Big5, Shift-JIS, EUC-KR, UTF-16 无 BOM, ANSI）
+detectEncoding = function(rawBytes) {
+	if(!rawBytes || #rawBytes == 0) return "utf8";
+	var n = #rawBytes;
+	// 1. BOM 精确判定
+	if(n >= 3 && rawBytes[1] == 0xEF && rawBytes[2] == 0xBB && rawBytes[3] == 0xBF) return "utf8_bom";
+	if(n >= 2 && rawBytes[1] == 0xFF && rawBytes[2] == 0xFE) return "utf16_le";
+	if(n >= 2 && rawBytes[1] == 0xFE && rawBytes[2] == 0xFF) return "utf16_be";
+
+	// 2. 无 BOM UTF-16 启发式（偶数长且高/低字节周期性为 0）
+	var sampleLen = ..math.min(n, 4096);
+	if(sampleLen >= 4) {
+		var zeroEven = 0;
+		var zeroOdd = 0;
+		for(i = 1; sampleLen; 2) {
+			if(rawBytes[i] == 0) zeroOdd += 1;
+			if(i + 1 <= sampleLen && rawBytes[i + 1] == 0) zeroEven += 1;
+		}
+		var pairs = sampleLen / 2;
+		if(zeroEven > pairs * 0.4 && zeroOdd < pairs * 0.05) return "utf16_le";
+		if(zeroOdd > pairs * 0.4 && zeroEven < pairs * 0.05) return "utf16_be";
+	}
+
+	// 3. 严格 UTF-8 校验
+	var validU8, hasNonAscii = validateUtf8(rawBytes, 65536);
+	if(validU8) return "utf8";
+
+	// 4. CJK 启发式打分（P1-11 修复：引入 Shift-JIS 平假名/片假名专属区间与半角片假名打分，避免被 GBK 超集掩盖）
+	var gbkPairs = 0;
+	var sjisPairs = 0;
+	var sjisKanaBonus = 0;
+	var big5Pairs = 0;
+	var totalHigh = 0;
+	var i = 1;
+	while(i <= sampleLen) {
+		var b1 = rawBytes[i];
+		if(b1 >= 0x80) {
+			totalHigh += 1;
+			if(b1 >= 0xA1 && b1 <= 0xDF && (i == sampleLen || rawBytes[i + 1] < 0x80)) {
+				sjisKanaBonus += 2;
+				i += 1;
+				continue;
+			}
+			if(i + 1 <= sampleLen) {
+				var b2 = rawBytes[i + 1];
+				if(b1 >= 0x81 && b1 <= 0xFE && ((b2 >= 0x40 && b2 <= 0x7E) || (b2 >= 0x80 && b2 <= 0xFE))) {
+					gbkPairs += 1;
+				}
+				if(((b1 >= 0x81 && b1 <= 0x9F) || (b1 >= 0xE0 && b1 <= 0xEF)) &&
+				   ((b2 >= 0x40 && b2 <= 0x7E) || (b2 >= 0x80 && b2 <= 0xFC))) {
+					sjisPairs += 1;
+					// Shift-JIS 高频平假名(0x82 0x9F-0xF1) / 片假名(0x83 0x40-0x96)
+					if((b1 == 0x82 && b2 >= 0x9F && b2 <= 0xF1) || (b1 == 0x83 && b2 >= 0x40 && b2 <= 0x96)) {
+						sjisKanaBonus += 3;
+					}
+				}
+				if(b1 >= 0xA1 && b1 <= 0xF9 && ((b2 >= 0x40 && b2 <= 0x7E) || (b2 >= 0xA1 && b2 <= 0xFE))) {
+					big5Pairs += 1;
+				}
+				i += 2;
+				continue;
+			}
+		}
+		i += 1;
+	}
+
+	if(totalHigh > 0) {
+		var acp = getSystemAnsiCp();
+		if(sjisKanaBonus >= 3 && sjisPairs >= totalHigh * 0.5) return "shift_jis";
+		if(gbkPairs >= totalHigh * 0.7) {
+			if(acp == 950 && big5Pairs >= gbkPairs) return "big5";
+			return "gb2312";
+		}
+		if(big5Pairs >= totalHigh * 0.7) return "big5";
+	}
+	return "ansi";
+};
+
+// 交换字节序（UTF-16 BE <-> LE）
+var _swapUtf16Bytes = function(rawBytes, startByte1) {
+	var n = #rawBytes;
+	var bodyLen = n - startByte1 + 1;
+	if(bodyLen <= 0) return _raw.buffer(0);
+	var out = _raw.buffer(bodyLen);
+	var i = 0;
+	while(i + 1 < bodyLen) {
+		out[i + 1] = rawBytes[startByte1 + i + 1];
+		out[i + 2] = rawBytes[startByte1 + i];
+		i += 2;
+	}
+	if(i < bodyLen) out[i + 1] = rawBytes[startByte1 + i];
+	return out;
+};
+
+// 从指定代码页字节流转为内部 UTF-8 字符串（二进制安全，支持 \0）
+var _mbToUtf8 = function(rawBytes, cp) {
+	var n = #rawBytes;
+	if(n == 0) return "";
+	if(cp == 65001) return rawBytes;
+	var srcBuf = _raw.buffer(rawBytes);
+	var cch = _apiMB2WC(cp, 0, srcBuf, n, null, 0);
+	if(cch <= 0) return rawBytes;
+	var wcBuf = _raw.buffer(cch * 2);
+	_apiMB2WC(cp, 0, srcBuf, n, wcBuf, cch);
+	var cbU8 = _apiWC2MB(65001, 0, wcBuf, cch, null, 0, null, null);
+	if(cbU8 <= 0) return "";
+	var u8Buf = _raw.buffer(cbU8);
+	_apiWC2MB(65001, 0, wcBuf, cch, u8Buf, cbU8, null, null);
+	return _raw.tostring(u8Buf, 1, cbU8);
+};
+
+// 从内部 UTF-8 字符串转为目标代码页字节流（二进制安全）
+var _utf8ToMb = function(utf8Str, cp) {
+	var n = #utf8Str;
+	if(n == 0) return "";
+	if(cp == 65001) return utf8Str;
+	var u8Buf = _raw.buffer(utf8Str);
+	var cch = _apiMB2WC(65001, 0, u8Buf, n, null, 0);
+	if(cch <= 0) return "";
+	var wcBuf = _raw.buffer(cch * 2);
+	_apiMB2WC(65001, 0, u8Buf, n, wcBuf, cch);
+	var cbMb = _apiWC2MB(cp, 0, wcBuf, cch, null, 0, null, null);
+	if(cbMb <= 0) return "";
+	var mbBuf = _raw.buffer(cbMb);
+	_apiWC2MB(cp, 0, wcBuf, cch, mbBuf, cbMb, null, null);
+	return _raw.tostring(mbBuf, 1, cbMb);
+};
+
+// 将原始文件字节按指定编码解码为内部 UTF-8 字符串
+decode = function(rawBytes, encId) {
+	if(!rawBytes || #rawBytes == 0) return "";
+	encId = encId || detectEncoding(rawBytes);
+
+	if(encId == "utf8") {
+		return rawBytes;
+	}
+	if(encId == "utf8_bom") {
+		if(#rawBytes >= 3 && rawBytes[1] == 0xEF && rawBytes[2] == 0xBB && rawBytes[3] == 0xBF) {
+			return _string.slice(rawBytes, 4);
+		}
+		return rawBytes;
+	}
+	if(encId == "utf16_le") {
+		var start1 = (#rawBytes >= 2 && rawBytes[1] == 0xFF && rawBytes[2] == 0xFE) ? 3 : 1;
+		var bodyLen = #rawBytes - start1 + 1;
+		if(bodyLen <= 0) return "";
+		var cch = ..math.floor(bodyLen / 2);
+		var wcBuf = _raw.buffer(_string.slice(rawBytes, start1));
+		var cbU8 = _apiWC2MB(65001, 0, wcBuf, cch, null, 0, null, null);
+		if(cbU8 <= 0) return "";
+		var u8Buf = _raw.buffer(cbU8);
+		_apiWC2MB(65001, 0, wcBuf, cch, u8Buf, cbU8, null, null);
+		return _raw.tostring(u8Buf, 1, cbU8);
+	}
+	if(encId == "utf16_be") {
+		var start1 = (#rawBytes >= 2 && rawBytes[1] == 0xFE && rawBytes[2] == 0xFF) ? 3 : 1;
+		var leBuf = _swapUtf16Bytes(rawBytes, start1);
+		var cch = ..math.floor(#leBuf / 2);
+		if(cch <= 0) return "";
+		var cbU8 = _apiWC2MB(65001, 0, leBuf, cch, null, 0, null, null);
+		if(cbU8 <= 0) return "";
+		var u8Buf = _raw.buffer(cbU8);
+		_apiWC2MB(65001, 0, leBuf, cch, u8Buf, cbU8, null, null);
+		return _raw.tostring(u8Buf, 1, cbU8);
+	}
+
+	var cp = getCodepage(encId);
+	return _mbToUtf8(rawBytes, cp);
+};
+
+// 将内部 UTF-8 字符串编码为目标格式原始字节（含 BOM）
+encode = function(utf8Str, encId) {
+	utf8Str = utf8Str || "";
+	encId = encId || "utf8";
+
+	if(encId == "utf8") {
+		return utf8Str;
+	}
+	if(encId == "utf8_bom") {
+		return '\xEF\xBB\xBF' ++ utf8Str;
+	}
+	if(encId == "utf16_le" || encId == "utf16_be") {
+		var bom = (encId == "utf16_le") ? '\xFF\xFE' : '\xFE\xFF';
+		if(#utf8Str == 0) return bom;
+		var u8Buf = _raw.buffer(utf8Str);
+		var cch = _apiMB2WC(65001, 0, u8Buf, #utf8Str, null, 0);
+		if(cch <= 0) return bom;
+		var wcBuf = _raw.buffer(cch * 2);
+		_apiMB2WC(65001, 0, u8Buf, #utf8Str, wcBuf, cch);
+		if(encId == "utf16_le") {
+			return bom ++ _raw.tostring(wcBuf, 1, cch * 2);
+		}
+		var leStr = _raw.tostring(wcBuf, 1, cch * 2);
+		var beBuf = _swapUtf16Bytes(leStr, 1);
+		return bom ++ _raw.tostring(beBuf, 1, #beBuf);
+	}
+
+	var cp = getCodepage(encId);
+	return _utf8ToMb(utf8Str, cp);
+};
+
+// 检测主要 EOL 格式
+detectEol = function(text) {
+	if(!text || #text == 0) return '\r\n';
+	var n = ..math.min(#text, 65536);
+	for(i = 1; n; 1) {
+		var b = text[i];
+		if(b == 13/*\r*/) {
+			if(i < n && text[i + 1] == 10/*\n*/) return '\r\n';
+			return '\r';
+		} elseif(b == 10/*\n*/) {
+			return '\n';
+		}
+	}
+	return '\r\n';
+};
+
+eolName = function(eol) {
+	if(eol == '\n') return "Unix (LF)";
+	if(eol == '\r') return "Macintosh (CR)";
+	return "Windows (CR LF)";
+};
+
+convertEol = function(text, targetEol) {
+	if(!text || #text == 0) return "";
+	targetEol = targetEol || '\r\n';
+	var norm = _string.replace(text, '\r\n', '\n');
+	norm = _string.replace(norm, '\r', '\n');
+	if(targetEol == '\n') return norm;
+	return _string.replace(norm, '\n', targetEol);
+};

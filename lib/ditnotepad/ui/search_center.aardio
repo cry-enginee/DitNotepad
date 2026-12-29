@@ -1,0 +1,622 @@
+// lib/ditnotepad/ui/search_center.aardio
+// Direct2D 主题一体高级对话框套件：
+// 1) 5 合 1 搜索中心（查找 / 替换 / 在文件中查找[多核并行] / 在项目中查找 / 5色标记）
+// 2) 列编辑器（文本插入 + 十/十六/八/二进制递增序列 + 前导零）
+// 3) 文档摘要弹窗 & 按字符范围查找弹窗
+
+import win.ui;
+import ditnotepad.d2d.d2d1;
+import ditnotepad.ui.theme_manager;
+import ditnotepad.ui.native_dialogs;
+
+namespace ditnotepad.ui;
+
+var _raw = ..raw;
+var _math = ..math;
+var _string = ..string;
+var _table = ..table;
+
+var _u32 = _raw.loadDll("user32.dll");
+var _apiBeginPaint     = _u32.api("BeginPaint", "addr(addr hwnd, pointer ps)");
+var _apiEndPaint       = _u32.api("EndPaint", "bool(addr hwnd, pointer ps)");
+var _apiInvalidateRect = _u32.api("InvalidateRect", "bool(addr hwnd, pointer rc, bool erase)");
+var _apiGetClientRect  = _u32.api("GetClientRect", "bool(addr hwnd, struct& rc)");
+var _apiSetWindowPos   = _u32.api("SetWindowPos", "bool(addr hwnd, addr after, int x, int y, int cx, int cy, INT flags)");
+var _apiSysParamsInfoW = _u32.api("SystemParametersInfoW", "bool(INT act, INT param, struct& rc, INT winIni)");
+var _apiGetDpiForWin   = null;
+try { _apiGetDpiForWin = _u32.api("GetDpiForWindow", "INT(addr hwnd)"); } catch(e) {}
+var _apiGetKeyState    = _u32.api("GetKeyState", "word(int vk)");
+
+var _lo16 = function(v) { var x = v & 0xFFFF; return (x >= 0x8000) ? (x - 0x10000) : x; };
+var _hi16 = function(v) { var x = (v >> 16) & 0xFFFF; return (x >= 0x8000) ? (x - 0x10000) : x; };
+
+var _backspaceUtf8 = function(t) {
+	if(!t || #t == 0) return "";
+	var i = #t;
+	while(i > 1 && (t[i] & 0xC0) == 0x80) i -= 1;
+	return (i > 1) ? _string.slice(t, 1, i - 1) : "";
+};
+
+var _decodeWmChar = function(ctx, wParam) {
+	if(wParam >= 0xD800 && wParam <= 0xDBFF) { ctx.hiSurrogate = wParam; return null; }
+	if(wParam >= 0xDC00 && wParam <= 0xDFFF && ctx.hiSurrogate !== null) {
+		var hi = ctx.hiSurrogate;
+		ctx.hiSurrogate = null;
+		return _string.fromUtf16(_string.pack(hi & 0xFF, (hi >> 8) & 0xFF, wParam & 0xFF, (wParam >> 8) & 0xFF));
+	}
+	ctx.hiSurrogate = null;
+	if(wParam < 32 || wParam == 0x7F) return null;
+	return _string.fromUtf16(_string.pack(wParam & 0xFF, (wParam >> 8) & 0xFF));
+};
+
+var _createD2DDialogHost = function(parentHwnd, title, baseW, baseH, isDark, themeObj) {
+	var theme = themeObj || (isDark ? ..ditnotepad.ui.defaultDark() : ..ditnotepad.ui.defaultLight());
+	var frm = ..win.form(
+		text = title;
+		right = baseW;
+		bottom = baseH;
+		border = "dialog frame";
+		parent = parentHwnd;
+		bgcolor = theme.isDark ? 0x1E1E1E : 0xF5F5F5;
+	);
+	..ditnotepad.ui.applyDarkTitleBar(frm.hwnd, theme.isDark);
+	var curDpi = (_apiGetDpiForWin && frm.hwnd) ? (_apiGetDpiForWin(frm.hwnd) || 96) * 1.0 : 96.0;
+	var dpiScale = curDpi / 96.0;
+	var okWa, wa = _apiSysParamsInfoW(0x0030, 0, { int l = 0; int t = 0; int r = 1920; int b = 1040 }, 0);
+	var targetW = _math.floor(baseW * dpiScale);
+	var targetH = _math.floor(baseH * dpiScale);
+	var wx = 120; var wy = 90;
+	if(okWa && wa.r > wa.l && wa.b > wa.t) {
+		targetW = _math.min(targetW, wa.r - wa.l - 40);
+		targetH = _math.min(targetH, wa.b - wa.t - 40);
+		wx = wa.l + _math.max(0, _math.floor((wa.r - wa.l - targetW) * 0.5));
+		wy = wa.t + _math.max(0, _math.floor((wa.b - wa.t - targetH) * 0.5));
+	}
+	var _, rc0 = _apiGetClientRect(frm.hwnd, { int l = 0; int t = 0; int r = targetW; int b = targetH });
+	var physW = _math.max(1, rc0.r); var physH = _math.max(1, rc0.b);
+	var renderer = ..ditnotepad.d2d.D2DRenderer(frm.hwnd, physW, physH);
+	if(renderer) renderer.setDpi(curDpi);
+
+	var ctx = {
+		frm = frm; theme = theme; renderer = renderer;
+		dpiScale = dpiScale; dipW = physW / dpiScale; dipH = physH / dpiScale;
+		targetW = targetW; targetH = targetH; wx = wx; wy = wy;
+		hitZones = {}; hoverId = null; focusField = null; hiSurrogate = null;
+	};
+	ctx.reg = function(id, kind, x, y, w, h, data) {
+		_table.push(ctx.hitZones, { id = id; kind = kind; x = x; y = y; w = w; h = h; data = data });
+	};
+	ctx.hit = function(px, py) {
+		for(i = #ctx.hitZones; 1; -1) {
+			var z = ctx.hitZones[i];
+			if(px >= z.x && px <= z.x + z.w && py >= z.y && py <= z.y + z.h) return z;
+		}
+		return null;
+	};
+	ctx.redraw = function() { if(frm.hwnd) _apiInvalidateRect(frm.hwnd, null, false); };
+	ctx.onSize = function(lParam) {
+		var nw = lParam & 0xFFFF; var nh = (lParam >> 16) & 0xFFFF;
+		if(nw > 0 && nh > 0 && ctx.renderer) {
+			ctx.dipW = _math.max(1, nw / ctx.dpiScale);
+			ctx.dipH = _math.max(1, nh / ctx.dpiScale);
+			ctx.renderer.resize(nw, nh);
+			ctx.redraw();
+		}
+	};
+	ctx.onMouseMove = function(lParam) {
+		var z = ctx.hit(_lo16(lParam) / ctx.dpiScale, _hi16(lParam) / ctx.dpiScale);
+		var nid = z ? z.id : null;
+		if(nid != ctx.hoverId) { ctx.hoverId = nid; ctx.redraw(); }
+	};
+	ctx.onClosing = function() {
+		if(ctx.renderer) { ctx.renderer.release(); ctx.renderer = null; }
+		if(frm.onClose) { var cb = frm.onClose; frm.onClose = null; cb(); }
+	};
+
+	var origShow = frm.show;
+	frm.show = function(flag) {
+		call(origShow, owner || frm, flag);
+		_apiSetWindowPos(frm.hwnd, 0, wx, wy, targetW, targetH, 0x0004);
+		var _, prc = _apiGetClientRect(frm.hwnd, { int l = 0; int t = 0; int r = targetW; int b = targetH });
+		var pw = _math.max(1, prc.r); var ph = _math.max(1, prc.b);
+		ctx.dipW = pw / dpiScale; ctx.dipH = ph / dpiScale;
+		if(ctx.renderer) ctx.renderer.resize(pw, ph);
+		if(ctx.paintFn) ctx.paintFn();
+	};
+	return ctx;
+};
+
+// 公共 D2D 小控件绘制工具
+var _drawInput = function(r, ctx, id, x, y, w, h, val, placeholder, theme) {
+	var focused = (ctx.focusField == id);
+	var ctrlBg = theme.isDark ? 0xFF1A1A1D : 0xFFFFFFFF;
+	r.fillRoundedRect(x, y, w, h, 4, ctrlBg);
+	r.drawRoundedRect(x, y, w, h, 4, focused ? theme.accent : theme.tabBorder, focused ? 1.5 : 1.0);
+	var show = (#val > 0) ? (focused ? (val ++ "|") : val) : (focused ? "|" : (placeholder || ""));
+	r.drawText(show, x + 8, y, w - 16, h, (#val > 0 || focused) ? theme.fg : theme.gutterFg, "Consolas", 12.5, 400, 0, 0, 2, true);
+	ctx.reg(id, "input", x, y, w, h, id);
+};
+
+var _drawCheck = function(r, ctx, id, x, y, w, label, checked, isRadio, theme) {
+	var bh = 22;
+	var bx = x; var by = y + 4;
+	if(isRadio) {
+		r.drawRoundedRect(bx, by, 14, 14, 7, checked ? theme.accent : theme.gutterFg, 1.4);
+		if(checked) r.fillCircle(bx + 7, by + 7, 3.8, theme.accent);
+	} else {
+		if(checked) {
+			r.fillRoundedRect(bx, by, 14, 14, 3, theme.accent);
+			r.drawLine(bx + 3, by + 7, bx + 6, by + 10, 0xFFFFFFFF, 1.6);
+			r.drawLine(bx + 6, by + 10, bx + 11, by + 4, 0xFFFFFFFF, 1.6);
+		} else {
+			r.drawRoundedRect(bx, by, 14, 14, 3, theme.gutterFg, 1.3);
+		}
+	}
+	r.drawText(label, bx + 20, y, w - 22, bh, theme.fg, "Segoe UI", 12.0, 400, 0, 0, 2, true);
+	ctx.reg(id, "check", x, y, w, bh, id);
+};
+
+var _drawButton = function(r, ctx, id, x, y, w, h, label, primary, theme) {
+	var hov = (ctx.hoverId == id);
+	var bg = primary ? theme.accent : (hov ? theme.tabInactiveBg : (theme.isDark ? 0xFF2D2D32 : 0xFFECECEC));
+	r.fillRoundedRect(x, y, w, h, 5, bg);
+	if(!primary) r.drawRoundedRect(x, y, w, h, 5, theme.tabBorder, 1.0);
+	r.drawText(label, x, y, w, h, primary ? 0xFFFFFFFF : theme.fg, "Segoe UI", 12.0, primary ? 600 : 400, 0, 2, 2, true);
+	ctx.reg(id, "btn", x, y, w, h, id);
+};
+
+// ============================================================
+// 1. 5 合 1 D2D 搜索中心（查找 / 替换 / 在文件中查找 / 在项目中查找 / 5色标记）
+// ============================================================
+createSearchCenterDialog = function(parentHwnd, isDark, callbacks, initOpts, themeObj) {
+	callbacks = callbacks || {};
+	initOpts = initOpts || {};
+	var ctx = _createD2DDialogHost(parentHwnd, "搜索与替换中心 — PCRE2 JIT", 650, 340, isDark, themeObj);
+	var frm = ctx.frm;
+	var theme = ctx.theme;
+
+	var st = {
+		tab = initOpts.tab || 1; // 1=查找 2=替换 3=在文件中查找 4=在项目中查找 5=标记
+		findText = initOpts.findText || "";
+		replText = initOpts.replText || "";
+		filters = initOpts.filters || "*.aardio;*.cpp;*.h;*.py;*.js;*.md;*.txt";
+		dirPath = initOpts.dirPath || ..io.fullpath(".");
+		projIdx = 1;
+		matchCase = false;
+		wholeWord = false;
+		wrapAround = true;
+		recursive = true;
+		mode = "normal"; // normal / extended / regex
+		dotAll = false;
+		markStyle = 0; // 0=FindMark, 1..5=TokenStyle 1..5
+		bookmarkMark = true;
+		status = "就绪 — PCRE2 10.44 JIT + 多核并行搜索已启用";
+	};
+	ctx.focusField = "in_find";
+
+	var getOpts = function() {
+		return {
+			mode = st.mode;
+			ignoreCase = !st.matchCase;
+			wholeWord = st.wholeWord;
+			wrapAround = st.wrapAround;
+			dotAll = st.dotAll;
+			filters = st.filters;
+			recursive = st.recursive;
+			styleId = st.markStyle;
+			bookmark = st.bookmarkMark;
+			projIdx = st.projIdx;
+		};
+	};
+
+	var tabs = { "查找"; "替换"; "在文件中查找"; "在项目中查找"; "标记" };
+
+	var paintFn = function() {
+		var r = ctx.renderer;
+		if(!r) return false;
+		ctx.hitZones = {};
+		if(!r.beginDraw()) return false;
+		r.clear(theme.bg);
+		var w = ctx.dipW; var h = ctx.dipH;
+
+		// 顶部 5 标签栏
+		var tabH = 34;
+		r.fillRect(0, 0, w, tabH, theme.panelBg);
+		r.drawLine(0, tabH - 1, w, tabH - 1, theme.tabBorder, 1.0);
+		var tx = 10;
+		for(i = 1; #tabs; 1) {
+			var tw = (i == 3 || i == 4) ? 112 : 76;
+			var isAct = (st.tab == i);
+			if(isAct) {
+				r.fillRect(tx, 3, tw, tabH - 3, theme.bg);
+				r.fillRect(tx, 2, tw, 2.5, theme.accent);
+			} elseif(ctx.hoverId == ("tab_" ++ tostring(i))) {
+				r.fillRect(tx, 3, tw, tabH - 4, theme.tabInactiveBg);
+			}
+			r.drawText(tabs[i], tx, 2, tw, tabH - 2, isAct ? theme.fg : theme.gutterFg, "Segoe UI", 12.5, isAct ? 600 : 400, 0, 2, 2, true);
+			ctx.reg("tab_" ++ tostring(i), "tab", tx, 0, tw, tabH, i);
+			tx += tw + 2;
+		}
+
+		var leftW = _math.max(280, w - 156);
+		var btnX = leftW + 18;
+		var btnW = w - btnX - 16;
+		var y = tabH + 16;
+
+		// 查找内容
+		r.drawText("查找目标:", 16, y, 76, 28, theme.fg, "Segoe UI", 12.0, 400, 0, 0, 2, true);
+		_drawInput(r, ctx, "in_find", 94, y, leftW - 94, 28, st.findText, "输入关键词或 PCRE2 正则...", theme);
+		y += 38;
+
+		// 替换目标（Tab 2 或 Tab 3）
+		if(st.tab == 2 || st.tab == 3) {
+			r.drawText("替换为:", 16, y, 76, 28, theme.fg, "Segoe UI", 12.0, 400, 0, 0, 2, true);
+			_drawInput(r, ctx, "in_repl", 94, y, leftW - 94, 28, st.replText, "支持 \u \L $1 (?1a:b) 模板...", theme);
+			y += 38;
+		}
+		if(st.tab == 3) {
+			r.drawText("文件过滤:", 16, y, 76, 28, theme.fg, "Segoe UI", 12.0, 400, 0, 0, 2, true);
+			_drawInput(r, ctx, "in_filt", 94, y, leftW - 94, 28, st.filters, "*.aardio;*.md;!*.bak", theme);
+			y += 36;
+			r.drawText("目标目录:", 16, y, 76, 28, theme.fg, "Segoe UI", 12.0, 400, 0, 0, 2, true);
+			_drawInput(r, ctx, "in_dir", 94, y, leftW - 94, 28, st.dirPath, "目录路径", theme);
+			y += 36;
+		} elseif(st.tab == 4) {
+			r.drawText("目标项目:", 16, y, 76, 28, theme.fg, "Segoe UI", 12.0, 400, 0, 0, 2, true);
+			for(pi = 1; 3; 1) {
+				_drawCheck(r, ctx, "proj_" ++ tostring(pi), 94 + (pi - 1) * 116, y + 3, 110, "项目面板 " ++ tostring(pi), st.projIdx == pi, true, theme);
+			}
+			y += 36;
+		} elseif(st.tab == 5) {
+			r.drawText("标记颜色:", 16, y, 76, 28, theme.fg, "Segoe UI", 12.0, 400, 0, 0, 2, true);
+			var swatchCols = { [0] = theme.findMark; [1] = theme.tokenColors[1]; [2] = theme.tokenColors[2]; [3] = theme.tokenColors[3]; [4] = theme.tokenColors[4]; [5] = theme.tokenColors[5] };
+			for(si = 0; 5; 1) {
+				var sx = 94 + si * 58;
+				var selS = (st.markStyle == si);
+				r.fillRoundedRect(sx, y + 3, 50, 22, 4, swatchCols[si] || theme.accent);
+				r.drawRoundedRect(sx, y + 3, 50, 22, 4, selS ? theme.fg : theme.tabBorder, selS ? 2.0 : 1.0);
+				r.drawText(si == 0 ? "默认" : ("色" ++ tostring(si)), sx, y + 3, 50, 22, theme.fg, "Segoe UI", 11.0, selS ? 700 : 400, 0, 2, 2, true);
+				ctx.reg("mk_" ++ tostring(si), "mkstyle", sx, y + 3, 50, 22, si);
+			}
+			y += 36;
+		}
+
+		// 通用选项行
+		_drawCheck(r, ctx, "chk_case", 16, y, 112, "区分大小写", st.matchCase, false, theme);
+		_drawCheck(r, ctx, "chk_word", 132, y, 102, "全词匹配", st.wholeWord, false, theme);
+		if(st.tab == 3) _drawCheck(r, ctx, "chk_rec", 238, y, 130, "包含子目录", st.recursive, false, theme);
+		elseif(st.tab == 5) _drawCheck(r, ctx, "chk_bm", 238, y, 130, "同时打书签", st.bookmarkMark, false, theme);
+		else _drawCheck(r, ctx, "chk_wrap", 238, y, 112, "循环查找", st.wrapAround, false, theme);
+		y += 30;
+
+		// 搜索模式单选行
+		_drawCheck(r, ctx, "rad_norm", 16, y, 96, "普通模式", st.mode == "normal", true, theme);
+		_drawCheck(r, ctx, "rad_ext", 118, y, 128, "扩展 (\n,\t)", st.mode == "extended", true, theme);
+		_drawCheck(r, ctx, "rad_rx", 252, y, 146, "正则 (PCRE2 JIT)", st.mode == "regex", true, theme);
+		_drawCheck(r, ctx, "chk_dot", 404, y, 96, ". 匹配换行", st.dotAll, false, theme);
+
+		// 右侧操作按钮列
+		var by = tabH + 16;
+		if(st.tab == 1) {
+			_drawButton(r, ctx, "act_next", btnX, by, btnW, 30, "查找下一个", true, theme);
+			_drawButton(r, ctx, "act_prev", btnX, by + 38, btnW, 30, "查找上一个", false, theme);
+			_drawButton(r, ctx, "act_count", btnX, by + 76, btnW, 30, "统计匹配数", false, theme);
+		} elseif(st.tab == 2) {
+			_drawButton(r, ctx, "act_next", btnX, by, btnW, 30, "查找下一个", false, theme);
+			_drawButton(r, ctx, "act_repl", btnX, by + 38, btnW, 30, "替换", true, theme);
+			_drawButton(r, ctx, "act_replall", btnX, by + 76, btnW, 30, "全部替换", false, theme);
+		} elseif(st.tab == 3) {
+			_drawButton(r, ctx, "act_fif", btnX, by, btnW, 30, "并行全部查找", true, theme);
+			_drawButton(r, ctx, "act_finf", btnX, by + 38, btnW, 30, "结果中再查找", false, theme);
+		} elseif(st.tab == 4) {
+			_drawButton(r, ctx, "act_fip", btnX, by, btnW, 30, "在项目中查找", true, theme);
+		} elseif(st.tab == 5) {
+			_drawButton(r, ctx, "act_mark", btnX, by, btnW, 30, "全部标记", true, theme);
+			_drawButton(r, ctx, "act_clearmk", btnX, by + 38, btnW, 30, "清除全部标记", false, theme);
+		}
+		_drawButton(r, ctx, "act_close", btnX, h - 66, btnW, 28, "关闭", false, theme);
+
+		// 底部状态栏
+		r.fillRect(0, h - 28, w, 28, theme.panelBg);
+		r.drawLine(0, h - 28, w, h - 28, theme.tabBorder, 1.0);
+		r.drawText(st.status, 14, h - 28, w - 28, 28, theme.gutterFg, "Segoe UI", 11.5, 400, 0, 0, 2, true);
+		return r.endDraw();
+	};
+	ctx.paintFn = paintFn;
+
+	var triggerAction = function(actId) {
+		var opts = getOpts();
+		if(actId == "act_next" && callbacks.onFindNext) callbacks.onFindNext(st.findText, opts, frm);
+		elseif(actId == "act_prev" && callbacks.onFindPrev) callbacks.onFindPrev(st.findText, opts, frm);
+		elseif(actId == "act_count" && callbacks.onCount) callbacks.onCount(st.findText, opts, frm);
+		elseif(actId == "act_repl" && callbacks.onReplace) callbacks.onReplace(st.findText, st.replText, opts, frm);
+		elseif(actId == "act_replall" && callbacks.onReplaceAll) callbacks.onReplaceAll(st.findText, st.replText, opts, frm);
+		elseif(actId == "act_fif" && callbacks.onFindInFiles) callbacks.onFindInFiles(st.dirPath, st.findText, opts, frm);
+		elseif(actId == "act_finf" && callbacks.onFindInFinder) callbacks.onFindInFinder(st.findText, opts, frm);
+		elseif(actId == "act_fip" && callbacks.onFindInProjects) callbacks.onFindInProjects(st.projIdx, st.findText, opts, frm);
+		elseif(actId == "act_mark" && callbacks.onMarkAll) callbacks.onMarkAll(st.findText, opts, frm);
+		elseif(actId == "act_clearmk" && callbacks.onClearMarks) callbacks.onClearMarks(frm);
+		elseif(actId == "act_close") frm.close();
+		ctx.redraw();
+	};
+
+	var ps = _raw.buffer(72);
+	frm.wndproc = function(hwnd, msg, wParam, lParam) {
+		if(msg == 0x0014) return 1;
+		if(msg == 0x000F) { _apiBeginPaint(hwnd, ps); paintFn(); _apiEndPaint(hwnd, ps); return 0; }
+		if(msg == 0x0005) { ctx.onSize(lParam); return 0; }
+		if(msg == 0x0200) { ctx.onMouseMove(lParam); return 0; }
+		if(msg == 0x0201) {
+			var z = ctx.hit(_lo16(lParam) / ctx.dpiScale, _hi16(lParam) / ctx.dpiScale);
+			if(!z) return 0;
+			if(z.kind == "tab") st.tab = z.data;
+			elseif(z.kind == "input") ctx.focusField = z.data;
+			elseif(z.kind == "mkstyle") st.markStyle = z.data;
+			elseif(z.kind == "check") {
+				if(z.data == "chk_case") st.matchCase = !st.matchCase;
+				elseif(z.data == "chk_word") st.wholeWord = !st.wholeWord;
+				elseif(z.data == "chk_wrap") st.wrapAround = !st.wrapAround;
+				elseif(z.data == "chk_rec") st.recursive = !st.recursive;
+				elseif(z.data == "chk_bm") st.bookmarkMark = !st.bookmarkMark;
+				elseif(z.data == "chk_dot") st.dotAll = !st.dotAll;
+				elseif(z.data == "rad_norm") st.mode = "normal";
+				elseif(z.data == "rad_ext") st.mode = "extended";
+				elseif(z.data == "rad_rx") st.mode = "regex";
+				elseif(z.data == "proj_1") st.projIdx = 1;
+				elseif(z.data == "proj_2") st.projIdx = 2;
+				elseif(z.data == "proj_3") st.projIdx = 3;
+			} elseif(z.kind == "btn") {
+				triggerAction(z.data);
+				return 0;
+			}
+			ctx.redraw();
+			return 0;
+		}
+		if(msg == 0x0100) {
+			if(wParam == 0x1B) { frm.close(); return 0; }
+			var ctrl = ((_apiGetKeyState(0x11) & 0x8000) != 0);
+			if(ctrl && wParam == 'V'# && ctx.focusField && ..ditnotepad.ui.getClipboardText) {
+				var clip = _string.replace(..ditnotepad.ui.getClipboardText(hwnd) || "", '[\r\n]+', "");
+				if(ctx.focusField == "in_find") st.findText = st.findText ++ clip;
+				elseif(ctx.focusField == "in_repl") st.replText = st.replText ++ clip;
+				elseif(ctx.focusField == "in_filt") st.filters = st.filters ++ clip;
+				elseif(ctx.focusField == "in_dir") st.dirPath = st.dirPath ++ clip;
+				ctx.redraw(); return 0;
+			}
+			if(wParam == 0x0D) {
+				triggerAction((st.tab == 3) ? "act_fif" : ((st.tab == 4) ? "act_fip" : ((st.tab == 5) ? "act_mark" : "act_next")));
+				return 0;
+			}
+			if(wParam == 0x08 && ctx.focusField) {
+				if(ctx.focusField == "in_find") st.findText = _backspaceUtf8(st.findText);
+				elseif(ctx.focusField == "in_repl") st.replText = _backspaceUtf8(st.replText);
+				elseif(ctx.focusField == "in_filt") st.filters = _backspaceUtf8(st.filters);
+				elseif(ctx.focusField == "in_dir") st.dirPath = _backspaceUtf8(st.dirPath);
+				ctx.redraw();
+				return 0;
+			}
+		}
+		if(msg == 0x0102 && ctx.focusField) {
+			var ch = _decodeWmChar(ctx, wParam);
+			if(ch) {
+				if(ctx.focusField == "in_find") st.findText = st.findText ++ ch;
+				elseif(ctx.focusField == "in_repl") st.replText = st.replText ++ ch;
+				elseif(ctx.focusField == "in_filt") st.filters = st.filters ++ ch;
+				elseif(ctx.focusField == "in_dir") st.dirPath = st.dirPath ++ ch;
+				ctx.redraw();
+			}
+			return 0;
+		}
+		if(msg == 0x0010 || msg == 0x0082) { ctx.onClosing(); }
+	};
+
+	frm.setStatus = function(msg) { st.status = msg || ""; ctx.redraw(); };
+	frm.setTab = function(t) { st.tab = t; ctx.redraw(); };
+	frm.state = st;
+	frm.paintTo = function(customR, w, h) {
+		var oldR = ctx.renderer; var ow = ctx.dipW; var oh = ctx.dipH;
+		ctx.renderer = customR; ctx.dipW = w; ctx.dipH = h;
+		var ok = paintFn();
+		ctx.renderer = oldR; ctx.dipW = ow; ctx.dipH = oh;
+		return ok;
+	};
+	return frm;
+};
+
+// ============================================================
+// 2. 列编辑器 D2D 对话框（文本插入 + Dec/Hex/Oct/Bin 递增序列）
+// ============================================================
+createColumnEditorDialog = function(parentHwnd, isDark, onApply, themeObj) {
+	var ctx = _createD2DDialogHost(parentHwnd, "列编辑器 (Alt+C)", 440, 320, isDark, themeObj);
+	var frm = ctx.frm; var theme = ctx.theme;
+	var st = {
+		mode = "number"; // text / number
+		text = "";
+		initial = "1";
+		step = "1";
+		repeat = "1";
+		leadingZero = true;
+		radix = "dec"; // dec / hex / oct / bin
+	};
+	ctx.focusField = "in_init";
+
+	var paintFn = function() {
+		var r = ctx.renderer; if(!r) return false;
+		ctx.hitZones = {};
+		if(!r.beginDraw()) return false;
+		r.clear(theme.bg);
+		var w = ctx.dipW; var h = ctx.dipH;
+		var y = 16;
+
+		_drawCheck(r, ctx, "m_text", 18, y, 160, "插入固定文本", st.mode == "text", true, theme);
+		y += 26;
+		_drawInput(r, ctx, "in_txt", 36, y, w - 54, 28, st.text, "输入每行插入的文本...", theme);
+		y += 40;
+
+		_drawCheck(r, ctx, "m_num", 18, y, 180, "插入递增数字序列", st.mode == "number", true, theme);
+		y += 28;
+		r.drawText("起始值:", 36, y, 64, 26, theme.fg, "Segoe UI", 12.0, 400, 0, 0, 2, true);
+		_drawInput(r, ctx, "in_init", 102, y, 100, 26, st.initial, "1", theme);
+		r.drawText("步长:", 220, y, 48, 26, theme.fg, "Segoe UI", 12.0, 400, 0, 0, 2, true);
+		_drawInput(r, ctx, "in_step", 272, y, 100, 26, st.step, "1", theme);
+		y += 36;
+		r.drawText("重复:", 36, y, 64, 26, theme.fg, "Segoe UI", 12.0, 400, 0, 0, 2, true);
+		_drawInput(r, ctx, "in_rep", 102, y, 100, 26, st.repeat, "1", theme);
+		_drawCheck(r, ctx, "chk_lz", 220, y + 2, 160, "补齐前导零", st.leadingZero, false, theme);
+		y += 38;
+
+		var rads = { { id="r_dec"; v="dec"; t="十进制" }; { id="r_hex"; v="hex"; t="十六进制" }; { id="r_oct"; v="oct"; t="八进制" }; { id="r_bin"; v="bin"; t="二进制" } };
+		for(i = 1; 4; 1) _drawCheck(r, ctx, rads[i].id, 36 + (i - 1) * 96, y, 92, rads[i].t, st.radix == rads[i].v, true, theme);
+
+		_drawButton(r, ctx, "btn_ok", w - 190, h - 46, 84, 30, "确定插入", true, theme);
+		_drawButton(r, ctx, "btn_cancel", w - 98, h - 46, 80, 30, "取消", false, theme);
+		return r.endDraw();
+	};
+	ctx.paintFn = paintFn;
+
+	var doConfirm = function() {
+		if(onApply) {
+			var nInit = ..tonumber(st.initial);
+			var nStep = ..tonumber(st.step);
+			var nRep  = ..tonumber(st.repeat);
+			var radixMap = { dec = 10; hex = 16; oct = 8; bin = 2 };
+			onApply({
+				mode = st.mode;
+				text = st.text;
+				initial = (nInit !== null) ? nInit : 0;
+				step = (nStep !== null) ? nStep : 1;
+				repeat = (nRep !== null) ? _math.max(1, nRep) : 1;
+				leadingZero = st.leadingZero;
+				radix = st.radix;
+				base = radixMap[st.radix] || 10;
+				padMode = st.leadingZero ? "zero" : "none";
+			});
+		}
+		frm.close();
+	};
+
+	var ps = _raw.buffer(72);
+	frm.wndproc = function(hwnd, msg, wParam, lParam) {
+		if(msg == 0x0014) return 1;
+		if(msg == 0x000F) { _apiBeginPaint(hwnd, ps); paintFn(); _apiEndPaint(hwnd, ps); return 0; }
+		if(msg == 0x0005) { ctx.onSize(lParam); return 0; }
+		if(msg == 0x0200) { ctx.onMouseMove(lParam); return 0; }
+		if(msg == 0x0201) {
+			var z = ctx.hit(_lo16(lParam) / ctx.dpiScale, _hi16(lParam) / ctx.dpiScale);
+			if(!z) return 0;
+			if(z.kind == "input") ctx.focusField = z.data;
+			elseif(z.kind == "check") {
+				if(z.data == "m_text") { st.mode = "text"; ctx.focusField = "in_txt"; }
+				elseif(z.data == "m_num") { st.mode = "number"; ctx.focusField = "in_init"; }
+				elseif(z.data == "chk_lz") st.leadingZero = !st.leadingZero;
+				elseif(z.data == "r_dec") st.radix = "dec";
+				elseif(z.data == "r_hex") st.radix = "hex";
+				elseif(z.data == "r_oct") st.radix = "oct";
+				elseif(z.data == "r_bin") st.radix = "bin";
+			} elseif(z.kind == "btn") {
+				if(z.data == "btn_ok") { doConfirm(); return 0; }
+				frm.close(); return 0;
+			}
+			ctx.redraw(); return 0;
+		}
+		if(msg == 0x0100) {
+			if(wParam == 0x1B) { frm.close(); return 0; }
+			if(wParam == 0x0D) { doConfirm(); return 0; }
+			var ctrl = ((_apiGetKeyState(0x11) & 0x8000) != 0);
+			if(ctrl && wParam == 'V'# && ctx.focusField && ..ditnotepad.ui.getClipboardText) {
+				var clip = _string.replace(..ditnotepad.ui.getClipboardText(hwnd) || "", '[\r\n]+', "");
+				if(ctx.focusField == "in_txt") st.text = st.text ++ clip;
+				elseif(ctx.focusField == "in_init") st.initial = st.initial ++ clip;
+				elseif(ctx.focusField == "in_step") st.step = st.step ++ clip;
+				elseif(ctx.focusField == "in_rep") st.repeat = st.repeat ++ clip;
+				ctx.redraw(); return 0;
+			}
+			if(wParam == 0x08 && ctx.focusField) {
+				if(ctx.focusField == "in_txt") st.text = _backspaceUtf8(st.text);
+				elseif(ctx.focusField == "in_init") st.initial = _backspaceUtf8(st.initial);
+				elseif(ctx.focusField == "in_step") st.step = _backspaceUtf8(st.step);
+				elseif(ctx.focusField == "in_rep") st.repeat = _backspaceUtf8(st.repeat);
+				ctx.redraw(); return 0;
+			}
+		}
+		if(msg == 0x0102 && ctx.focusField) {
+			var ch = _decodeWmChar(ctx, wParam);
+			if(ch) {
+				if(ctx.focusField == "in_txt") st.text = st.text ++ ch;
+				elseif(ctx.focusField == "in_init") st.initial = st.initial ++ ch;
+				elseif(ctx.focusField == "in_step") st.step = st.step ++ ch;
+				elseif(ctx.focusField == "in_rep") st.repeat = st.repeat ++ ch;
+				ctx.redraw();
+			}
+			return 0;
+		}
+		if(msg == 0x0010 || msg == 0x0082) { ctx.onClosing(); }
+	};
+	frm.state = st;
+	frm.confirm = doConfirm;
+	frm.paintTo = function(customR, w, h) {
+		var oldR = ctx.renderer; var ow = ctx.dipW; var oh = ctx.dipH;
+		ctx.renderer = customR; ctx.dipW = w; ctx.dipH = h;
+		var ok = paintFn();
+		ctx.renderer = oldR; ctx.dipW = ow; ctx.dipH = oh;
+		return ok;
+	};
+	return frm;
+};
+
+// ============================================================
+// 3. 文档摘要 D2D 弹窗
+// ============================================================
+createDocSummaryDialog = function(parentHwnd, isDark, summary, themeObj) {
+	var ctx = _createD2DDialogHost(parentHwnd, "文档摘要信息", 420, 290, isDark, themeObj);
+	var frm = ctx.frm; var theme = ctx.theme;
+	summary = summary || {};
+	var rows = {
+		{ "文件路径"; summary.path || "(未命名文档)" };
+		{ "总字符数 (含空白)"; tostring(summary.chars || 0) };
+		{ "正文字符数 (不含空白)"; tostring(summary.charsNoWs || 0) };
+		{ "单词总数"; tostring(summary.words || 0) };
+		{ "总行数"; tostring(summary.lines || 0) };
+		{ "文档总字节数"; tostring(summary.bytes || 0) ++ " 字节" };
+		{ "字符编码 / 行尾"; tostring(summary.encoding || "UTF-8") ++ "  /  " ++ tostring(summary.eol || "CRLF") };
+	};
+
+	var paintFn = function() {
+		var r = ctx.renderer; if(!r) return false;
+		ctx.hitZones = {};
+		if(!r.beginDraw()) return false;
+		r.clear(theme.bg);
+		var w = ctx.dipW; var h = ctx.dipH;
+		var y = 16;
+		for(i = 1; #rows; 1) {
+			r.fillRoundedRect(16, y, w - 32, 28, 4, (i % 2 == 1) ? theme.panelBg : theme.bg);
+			r.drawText(rows[i][1], 24, y, 150, 28, theme.gutterFg, "Segoe UI", 12.0, 600, 0, 0, 2, true);
+			r.drawText(rows[i][2], 178, y, w - 200, 28, theme.fg, "Consolas", 12.0, 400, 0, 0, 2, true);
+			y += 30;
+		}
+		_drawButton(r, ctx, "btn_ok", w - 96, h - 44, 80, 28, "关闭", true, theme);
+		return r.endDraw();
+	};
+	ctx.paintFn = paintFn;
+	var ps = _raw.buffer(72);
+	frm.wndproc = function(hwnd, msg, wParam, lParam) {
+		if(msg == 0x0014) return 1;
+		if(msg == 0x000F) { _apiBeginPaint(hwnd, ps); paintFn(); _apiEndPaint(hwnd, ps); return 0; }
+		if(msg == 0x0005) { ctx.onSize(lParam); return 0; }
+		if(msg == 0x0200) { ctx.onMouseMove(lParam); return 0; }
+		if(msg == 0x0201) {
+			var z = ctx.hit(_lo16(lParam) / ctx.dpiScale, _hi16(lParam) / ctx.dpiScale);
+			if(z && z.kind == "btn") { frm.close(); return 0; }
+		}
+		if(msg == 0x0100 && (wParam == 0x1B || wParam == 0x0D)) { frm.close(); return 0; }
+		if(msg == 0x0010 || msg == 0x0082) { ctx.onClosing(); }
+	};
+	frm.paintTo = function(customR, w, h) {
+		var oldR = ctx.renderer; var ow = ctx.dipW; var oh = ctx.dipH;
+		ctx.renderer = customR; ctx.dipW = w; ctx.dipH = h;
+		var ok = paintFn();
+		ctx.renderer = oldR; ctx.dipW = ow; ctx.dipH = oh;
+		return ok;
+	};
+	return frm;
+};

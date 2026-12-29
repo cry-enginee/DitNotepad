@@ -1,0 +1,268 @@
+// lib/ditnotepad/automation/macro_run.aardio
+// P5 自动化引擎：
+// 1) 宏录制、停止、单次回放、多次运行（N 次 / 至 EOF）、持久化与快捷键绑定
+// 2) Run 外部命令引擎（完整 11 个 Notepad++ 内置变量展开 + HMAC-SHA256 防篡改签名）
+
+import JSON;
+import ditnotepad.ops.text_ops;
+
+namespace ditnotepad.automation;
+
+var _string = ..string;
+var _table = ..table;
+var _json = ..JSON;
+var _ops = ..ditnotepad.ops;
+
+// ============================================================
+// 1. 宏引擎（MacroEngine）
+// ============================================================
+class MacroEngine {
+	ctor(storePath) {
+		this.storePath = storePath;
+		this.recording = false;
+		this.currentSteps = {};
+		this.lastRecorded = {};
+		this.savedMacros = {}; // array of { name, shortcut, steps }
+	};
+
+	startRecording = function() {
+		this.recording = true;
+		this.currentSteps = {};
+		return true;
+	};
+
+	stopRecording = function() {
+		this.recording = false;
+		this.lastRecorded = this.currentSteps;
+		return #this.lastRecorded;
+	};
+
+	// 记录单步动作：{ cmd = "insert"|"backspace"|"delete"|"moveH"|"moveV"|"home"|"end"|"dupLine"|"case"|"command", arg1, arg2 }
+	recordStep = function(cmd, arg1, arg2) {
+		if(!this.recording) return;
+		_table.push(this.currentSteps, { cmd = cmd; arg1 = arg1; arg2 = arg2 });
+	};
+
+	executeStep = function(step, view, cmdDispatcher) {
+		if(!step || !view) return false;
+		var cmd = step.cmd;
+		if(cmd == "insert") return view.insertText(step.arg1 || "");
+		if(cmd == "newline") return view.insertNewlineWithAutoIndent();
+		if(cmd == "backspace") return view.backspace();
+		if(cmd == "delete") return view.deleteForward();
+		if(cmd == "moveH") { view.moveHorizontal(step.arg1 || 1, step.arg2 ? true : false, false); return true; }
+		if(cmd == "moveV") { view.moveVertical(step.arg1 || 1, step.arg2 ? true : false); return true; }
+		if(cmd == "home") { view.moveLineBoundary(false, step.arg1 ? true : false); return true; }
+		if(cmd == "end") { view.moveLineBoundary(true, step.arg1 ? true : false); return true; }
+		if(cmd == "dupLine") {
+			var row = view.doc.offsetToLineByteCol(view.primaryCursor().caret);
+			_ops.docDuplicateLine(view.doc, row);
+			return true;
+		}
+		if(cmd == "command" && cmdDispatcher) {
+			return cmdDispatcher(step.arg1, step.arg2);
+		}
+		return false;
+	};
+
+	playbackSteps = function(steps, view, cmdDispatcher) {
+		if(!steps || #steps == 0 || !view) return 0;
+		var wasRec = this.recording;
+		this.recording = false;
+		view.doc.beginTransaction();
+		var executed = 0;
+		for(i = 1; #steps; 1) {
+			this.executeStep(steps[i], view, cmdDispatcher);
+			executed += 1;
+		}
+		view.doc.endTransaction();
+		this.recording = wasRec;
+		return executed;
+	};
+
+	playback = function(view, cmdDispatcher) {
+		return this.playbackSteps(this.lastRecorded, view, cmdDispatcher);
+	};
+
+	// 运行宏多次（times > 0）或运行至文件末尾（untilEof == true，带防死循环保护）
+	runMultipleTimes = function(steps, view, times, untilEof, cmdDispatcher) {
+		steps = steps || this.lastRecorded;
+		if(!steps || #steps == 0 || !view) return 0;
+		var runs = 0;
+		if(!untilEof) {
+			var n = times || 1;
+			for(i = 1; n; 1) {
+				this.playbackSteps(steps, view, cmdDispatcher);
+				runs += 1;
+			}
+			return runs;
+		}
+		var maxSafety = 10000;
+		while(runs < maxSafety) {
+			var beforeOff = view.primaryCursor().caret;
+			var beforeLen = view.doc.length();
+			if(beforeOff >= beforeLen) break;
+			this.playbackSteps(steps, view, cmdDispatcher);
+			runs += 1;
+			var afterOff = view.primaryCursor().caret;
+			var afterLen = view.doc.length();
+			// 若既未推进光标也未改变文档长度，立即终止防止死循环
+			if(afterOff <= beforeOff && afterLen == beforeLen) break;
+			if(afterOff >= afterLen) break;
+		}
+		return runs;
+	};
+
+	saveMacro = function(name, shortcut, steps) {
+		steps = steps || this.lastRecorded;
+		if(!name || #name == 0 || !steps || #steps == 0) return false;
+		for(i = 1; #this.savedMacros; 1) {
+			if(this.savedMacros[i].name == name) {
+				this.savedMacros[i].shortcut = shortcut || "";
+				this.savedMacros[i].steps = steps;
+				return true;
+			}
+		}
+		_table.push(this.savedMacros, { name = name; shortcut = shortcut || ""; steps = steps });
+		return true;
+	};
+
+	persistToFile = function(path) {
+		var dst = path || this.storePath;
+		if(!dst) return false;
+		return ..string.save(dst, _json.stringify({ macros = this.savedMacros }, true)) ? true : false;
+	};
+
+	loadFromFile = function(path) {
+		var src = path || this.storePath;
+		if(!src || !..io.exist(src)) return 0;
+		var ok, parsed = call(_json.parse, _json, ..string.load(src) || "");
+		if(!ok || ..type(parsed) != "table" || !parsed.macros) return 0;
+		this.savedMacros = parsed.macros;
+		return #this.savedMacros;
+	};
+}
+
+// ============================================================
+// 2. Run 外部命令引擎（完整 11 个 Notepad++ 环境变量 + HMAC 防篡改签名）
+// ============================================================
+var _getWordAtCaret = function(doc, caretOff) {
+	var row, bcol = doc.offsetToLineByteCol(caretOff);
+	var line = doc.getLine(row);
+	var n = #line;
+	if(n == 0) return "";
+	var isW = function(b) { return (b >= 48 && b <= 57) || (b >= 65 && b <= 90) || (b >= 97 && b <= 122) || b == 95 || b >= 0x80; };
+	var p = ..math.max(1, ..math.min(n, bcol + 1));
+	if(!isW(line[p])) return "";
+	var s = p;
+	while(s > 1 && isW(line[s - 1])) s -= 1;
+	var e = p;
+	while(e < n && isW(line[e + 1])) e += 1;
+	return _string.slice(line, s, e);
+};
+
+// 展开全部 11 个 Notepad++ Run 变量
+expandRunVariables = function(cmdTemplate, workspace) {
+	if(!cmdTemplate || #cmdTemplate == 0) return "";
+	var buf = workspace ? workspace.getActiveBuffer() : null;
+	var view = workspace ? workspace.getActiveView() : null;
+	var fullPath = (buf && buf.filePath) ? buf.filePath : "";
+	var sp = (#fullPath > 0) ? ..io.splitpath(fullPath) : null;
+	var exeFull = ..io._exepath || ..io.fullpath("main.aardio");
+	var exeSp = ..io.splitpath(exeFull);
+
+	var curLine = 1;
+	var curCol = 1;
+	var curLineStr = "";
+	var curWord = "";
+	if(view && view.doc) {
+		var st = view.getCaretStatus();
+		curLine = st.line;
+		curCol = st.col;
+		curLineStr = view.doc.getLine(curLine);
+		curWord = _getWordAtCaret(view.doc, view.primaryCursor().caret);
+	}
+
+	var vars = {
+		["$(FULL_CURRENT_PATH)"] = fullPath;
+		["$(CURRENT_DIRECTORY)"] = sp ? _string.trimRight(sp.dir || "", '\\/') : "";
+		["$(FILE_NAME)"]         = sp ? (sp.file || "") : (buf ? buf.title : "");
+		["$(NAME_PART)"]         = sp ? (sp.name || "") : "";
+		["$(EXT_PART)"]          = sp ? _string.trimLeft(sp.ext || "", ".") : "";
+		["$(CURRENT_WORD)"]      = curWord;
+		["$(NPP_DIRECTORY)"]     = exeSp ? _string.trimRight(exeSp.dir || "", '\\/') : "";
+		["$(NPP_FULL_FILE_PATH)"]= exeFull;
+		["$(CURRENT_LINE)"]      = tostring(curLine);
+		["$(CURRENT_COLUMN)"]    = tostring(curCol);
+		["$(CURRENT_LINESTR)"]   = curLineStr;
+	};
+
+	var out = cmdTemplate;
+	for(k, v in vars) {
+		var pos = 1;
+		while(true) {
+			var s, e = _string.indexOf(out, k, pos);
+			if(!s) break;
+			var left = (s > 1) ? _string.slice(out, 1, s - 1) : "";
+			var right = (e < #out) ? _string.slice(out, e + 1) : "";
+			out = left ++ v ++ right;
+			pos = s + #v;
+		}
+	}
+	return out;
+};
+
+var _computeCommandHmac = function(payloadStr, secretKey) {
+	var key = secretKey || "DitNotepad_Shortcuts_Integrity_v1";
+	if(..crypto && ..crypto.hmacSha256) {
+		return _string.lower(..crypto.hmacSha256(key, payloadStr || ""));
+	}
+	return _ops.hashText("sha256", key ++ ":" ++ (payloadStr || ""));
+};
+computeCommandHmac = _computeCommandHmac;
+
+class RunCommandManager {
+	ctor(storePath) {
+		this.storePath = storePath;
+		this.commands = {
+			{ name = "Open in Explorer"; cmd = 'explorer.exe /select,"$(FULL_CURRENT_PATH)"'; shortcut = "" };
+			{ name = "Open PowerShell Here"; cmd = 'powershell.exe -NoExit -Command "Set-Location \'$(CURRENT_DIRECTORY)\'"'; shortcut = "" };
+		};
+	};
+
+	addCommand = function(name, cmd, shortcut) {
+		if(!name || !cmd) return false;
+		_table.push(this.commands, { name = name; cmd = cmd; shortcut = shortcut || "" });
+		return true;
+	};
+
+	canonicalPayload = function(cmds) {
+		var parts = {};
+		for(i = 1; #cmds; 1) {
+			var c = cmds[i];
+			_table.push(parts, (c.name || "") ++ '\x00' ++ (c.cmd || "") ++ '\x00' ++ (c.shortcut || ""));
+		}
+		return _string.join(parts, '\n');
+	};
+
+	saveSigned = function(path, secretKey) {
+		var dst = path || this.storePath;
+		if(!dst) return false;
+		var body = this.canonicalPayload(this.commands);
+		var sig = _computeCommandHmac(body, secretKey);
+		var wrapped = _json.stringify({ commands = this.commands; hmac = sig }, true);
+		return ..string.save(dst, wrapped) ? true : false;
+	};
+
+	loadAndVerify = function(path, secretKey) {
+		var src = path || this.storePath;
+		if(!src || !..io.exist(src)) return false, "not_found";
+		var ok, obj = call(_json.parse, _json, ..string.load(src) || "");
+		if(!ok || ..type(obj) != "table" || !obj.commands) return false, "invalid_json";
+		var body = this.canonicalPayload(obj.commands);
+		var expected = _computeCommandHmac(body, secretKey);
+		if(obj.hmac != expected) return false, "hmac_mismatch";
+		this.commands = obj.commands;
+		return true, "ok";
+	};
+}

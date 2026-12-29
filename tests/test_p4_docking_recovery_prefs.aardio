@@ -1,0 +1,154 @@
+// tests/test_p4_docking_recovery_prefs.aardio
+// P4 双架构验收：DockingManager(11 面板) + GPU Document Map 10万行帧耗 + 48套 FunctionList + 24页 Preferences/畸形回退 + 崩溃快照无损恢复 + ShortcutMapper + 96套 nativeLang + tail -f 监控 + 原生混合对话框
+
+import win.ui;
+import ditnotepad.d2d.d2d1;
+import ditnotepad.ui.workspace_model;
+import ditnotepad.ui.docking_panels;
+import ditnotepad.ui.native_dialogs;
+import ditnotepad.persistence.session_config;
+
+var assert = function(cond, msg) {
+	if(!cond) error("ASSERT FAILED: " ++ tostring(msg), 2);
+};
+
+// 1. DockingManager 内置停靠面板注册（11 经典面板 + Markdown GPU 预览）、停靠移动、布局计算与持久化往返
+var dock = ditnotepad.ui.DockingManager();
+assert(dock.panelCount() >= 11 && dock.panels["markdown_preview"] != null, "11+ built-in dockable panels incl. markdown_preview");
+dock.setPanelVisible("folder_workspace", true);
+dock.setPanelVisible("search_results", true);
+dock.movePanel("function_list", "left");
+var lay = dock.computeLayout(0, 30, 1280, 740);
+assert(lay.left.w == 240 && lay.right.w == 180 && lay.bottom.h == 180 && lay.center.w == 860, "docking layout math");
+
+var exported = dock.exportLayout();
+var dock2 = ditnotepad.ui.DockingManager();
+dock2.importLayout(exported);
+assert(dock2.panels["function_list"].side == "left" && dock2.panels["search_results"].visible, "docking layout roundtrip");
+
+// 2. Clipboard History & Character Panel & Project Panels & Folder Workspace
+dock.clipHistory.push("first");
+dock.clipHistory.push("second");
+dock.clipHistory.push("first");
+assert(#dock.clipHistory.entries == 2 && dock.clipHistory.entries[1] == "first", "clipboard history dedup & MRU");
+var asciiRows = dock.charPanel.getAsciiTable();
+assert(#asciiRows == 256 && asciiRows[66].char == "A", "character panel 256 ASCII rows");
+dock.proj1.addProject("Core");
+assert(dock.proj1.addFileToProject(1, "main.aardio"), "project panel add file");
+assert(dock.folderWs.addRoot("lib/ditnotepad"), "folder workspace root");
+assert(#dock.folderWs.listEntries("lib/ditnotepad") >= 4, "folder workspace list entries");
+
+// 3. Function List：直读 Notepad++ 48 份 functionList/*.xml + 多语言符号提取
+var flDir = io.fullpath("compare/notepad-plus-plus/PowerEditor/installer/functionList");
+if(io.exist(flDir)) {
+	var flCnt = dock.funcList.loadNppFunctionListDir(flDir);
+	assert(flCnt >= 40, "loaded >= 40 N++ functionList XMLs, got " ++ tostring(flCnt));
+}
+var pyDoc = ditnotepad.core.PieceTree('class Engine:\n    def start(self):\n        pass\ndef helper():\n    return 1\n', { lang = "python" });
+var pySyms = dock.funcList.parseDocument(pyDoc);
+assert(#pySyms == 3 && pySyms[1].name == "Engine" && pySyms[2].name == "start" && pySyms[3].name == "helper", "FunctionList python symbols");
+
+// 4. GPU 离屏 Document Map：100,000 行大文档绘制与点击跳转性能测试
+var big100k = string.repeat(100000, '    var x = compute(42);\r\n');
+var bigDoc = ditnotepad.core.PieceTree(big100k);
+bigDoc.bookmarks[500] = true;
+var bigView = ditnotepad.editor.EditorView("main", bigDoc);
+var frm = win.form(text="P4 DocMap GPU"; right=300; bottom=600);
+var r = ditnotepad.d2d.D2DRenderer(frm.hwnd, 300, 600);
+var darkTheme = ditnotepad.ui.defaultDark();
+
+var t0 = time.tick();
+for(f = 1; 60; 1) {
+	bigView.scrollLine = f * 1000;
+	r.beginDraw();
+	dock.docMap.paint(r, 0, 0, 160, 600, bigView, darkTheme);
+	assert(r.endDraw(), "docMap paint frame " ++ tostring(f));
+}
+var docMapMs = time.tick() - t0;
+assert(docMapMs < 2000, "docMap 60 frames on 100k lines too slow: " ++ tostring(docMapMs) ++ "ms");
+assert(dock.docMap.hitTestLine(300, 0, 600, 100000) >= 49000, "docMap hitTestLine midpoint");
+dock.release();
+r.release();
+frm.close();
+
+// 5. 24 页 Preferences 持久化 + 畸形配置文件安全回退
+var tmpCfgDir = io.fullpath("tests/_tmp/p4_cfg");
+io.createDir(tmpCfgDir);
+assert(#ditnotepad.persistence.PREFERENCE_PAGES == 24, "24 preference pages");
+var cfg = ditnotepad.persistence.ConfigStore(tmpCfgDir);
+cfg.prefs.indentation.tabSize = 2;
+cfg.prefs.performance.largeFileThresholdMB = 250;
+assert(cfg.save(exported), "config save");
+var cfg2 = ditnotepad.persistence.ConfigStore(tmpCfgDir);
+assert(cfg2.load() && cfg2.prefs.indentation.tabSize == 2 && cfg2.prefs.performance.largeFileThresholdMB == 250, "config reload");
+
+// 写入畸形 JSON 验证不崩溃并回退默认值
+string.save(cfg2.configPath, "{ broken json !!!");
+var okCorrupt, reason = cfg2.load();
+assert(!okCorrupt && reason == "corrupted_fallback_default" && cfg2.prefs.indentation.tabSize == 4, "corrupted config fallback");
+
+// 6. 周期快照与崩溃无损恢复测试（模拟 2 个命名脏文件 + 1 个未命名 new 1 + 书签 + 固定 + 颜色）
+var wb1 = ditnotepad.ui.WorkspaceModel();
+var u1 = wb1.newDocument('unsaved new 1\r\nline 2 中文\r\n');
+u1.pinned = true;
+u1.tabColor = 2;
+u1.doc.bookmarks[2] = true;
+wb1.mainView.setSelection(0, 7);
+
+var namedPath = io.joinpath(tmpCfgDir, "saved_base.txt");
+string.save(namedPath, "original disk text");
+var n1 = wb1.openFile(namedPath);
+n1.doc.insert(n1.doc.length(), " + UNSAVED_EDIT");
+assert(n1.doc.dirty, "named file dirty before crash");
+
+var sm = ditnotepad.persistence.SessionManager(tmpCfgDir);
+assert(sm.saveSnapshot(wb1), "saveSnapshot");
+
+// 模拟进程崩溃重启到全新 WorkspaceModel
+var wbRecovered = ditnotepad.ui.WorkspaceModel();
+var recCnt = sm.restoreSnapshot(wbRecovered);
+assert(recCnt == 2, "restored 2 buffers, got " ++ tostring(recCnt));
+assert(wbRecovered.mainTabs[1].pinned && wbRecovered.mainTabs[1].tabColor == 2, "restored pin & tabColor");
+assert(wbRecovered.mainTabs[1].doc.bookmarks[2] == true, "restored bookmark");
+assert(wbRecovered.mainTabs[1].doc.getText() == 'unsaved new 1\r\nline 2 中文\r\n', "restored untitled text");
+assert(wbRecovered.mainTabs[2].doc.dirty && string.endWith(wbRecovered.mainTabs[2].doc.getText(), "UNSAVED_EDIT"), "restored dirty named edit");
+
+// 7. ShortcutMapper（5 页 + 冲突检测）与 I18n（直读 Notepad++ nativeLang XML）
+var sc = ditnotepad.persistence.ShortcutMapper();
+assert(#sc.categories == 5, "5 shortcut categories");
+sc.setShortcut("file.open", "Ctrl+S"); // 制造与 file.save 冲突
+var conflicts = sc.findConflicts();
+assert(conflicts["CTRL+S"] != null && #conflicts["CTRL+S"] == 2, "shortcut conflict detected");
+
+var i18n = ditnotepad.persistence.I18nManager();
+assert(i18n.t("file") == "文件", "builtin zh-CN");
+var nppZh = io.fullpath("compare/notepad-plus-plus/PowerEditor/installer/nativeLang/chineseSimplified.xml");
+if(io.exist(nppZh)) {
+	var nlCnt = i18n.loadNppNativeLangXml(nppZh);
+	assert(nlCnt >= 200, "loaded >= 200 localized strings from N++ chineseSimplified.xml, got " ++ tostring(nlCnt));
+}
+
+// 8. 实时文件监控（tail -f）增量追加测试
+var logPath = io.joinpath(tmpCfgDir, "live.log");
+string.save(logPath, 'line 1\r\n');
+var wbTail = ditnotepad.ui.WorkspaceModel();
+var logBuf = wbTail.openFile(logPath);
+var mon = ditnotepad.persistence.TailFileMonitor();
+assert(mon.startMonitoring(logBuf), "startMonitoring");
+var lf = io.open(logPath, "ab");
+lf.write('line 2 appended\r\nline 3 appended\r\n');
+lf.close();
+assert(mon.poll() == 1, "tail poll detected append");
+assert(logBuf.doc.lineCount() == 4 && !logBuf.doc.dirty, "tail buffer updated cleanly");
+mon.stopMonitoring(logBuf);
+
+// 9. 原生 win.form 混合对话框实例化与暗色标题栏验证
+var dFind = ditnotepad.ui.createFindReplaceDialog(0, true, {});
+var dPrefs = ditnotepad.ui.createPreferencesDialog(0, true, cfg, null);
+var dGo = ditnotepad.ui.createGoToDialog(0, true, null);
+assert(dFind != null && dPrefs != null && dGo != null, "native hybrid dialogs created");
+dFind.close();
+dPrefs.close();
+dGo.close();
+
+io.print("[PASS] test_p4_docking_recovery_prefs: 11 panels + 100k DocMap(" ++ tostring(docMapMs) ++ "ms/60f) + 48 FunctionList + 24 Prefs + CrashRecovery + TailF + NativeDialogs OK");

@@ -1,0 +1,392 @@
+// lib/ditnotepad/lang/code_intelligence.aardio
+// 代码折叠（词法大括号 + 缩进折叠 + 1-8 级）、括号匹配、XML/HTML 标签匹配、智能高亮、自动闭合、URL 热区、34 语言自动补全与 Calltip
+
+import ditnotepad.search.regex_engine;
+
+namespace ditnotepad.lang;
+
+var _string = ..string;
+var _table = ..table;
+var _math = ..math;
+var _rx = ..ditnotepad.search;
+
+// ============================================================
+// 1. 代码折叠分析器（大括号词法折叠 + 缩进折叠 + 1..8 级）
+// ============================================================
+var _INDENT_LANGS = { python = true; yaml = true; nim = true; coffee = true };
+
+computeFoldRegions = function(doc, lang) {
+	if(!doc) return {};
+	var lc = doc.lineCount();
+	var regions = {}; // array of { startLine, endLine, level }
+	var useIndent = _INDENT_LANGS[lang || ""] ? true : false;
+
+	if(useIndent) {
+		var stack = {}; // { line, indent, level }
+		for(r = 1; lc; 1) {
+			var line = doc.getLine(r);
+			var tr = _string.trim(line, ' \t');
+			if(#tr == 0) continue;
+			var indent = 0;
+			for(k = 1; #line; 1) {
+				if(line[k] == 32) indent += 1;
+				elseif(line[k] == 9) indent += 4;
+				else break;
+			}
+			while(#stack > 0 && indent <= stack[#stack].indent) {
+				var top = _table.pop(stack);
+				if(r - 1 > top.line) {
+					_table.push(regions, { startLine = top.line; endLine = r - 1; level = top.level });
+				}
+			}
+			if(_string.endWith(tr, ":")) {
+				_table.push(stack, { line = r; indent = indent; level = #stack + 1 });
+			}
+		}
+		while(#stack > 0) {
+			var top = _table.pop(stack);
+			if(lc > top.line) _table.push(regions, { startLine = top.line; endLine = lc; level = top.level });
+		}
+		return regions;
+	}
+
+	// 通用大括号折叠（P1-3 修复：用 while 替代 numeric for 使转义字符跳过生效，并跨行跟踪 /* */ 块注释）
+	var stack = {};
+	var inBlockComment = false;
+	for(r = 1; lc; 1) {
+		var line = doc.getLine(r);
+		var inStr = 0;
+		var k = 1;
+		var n = #line;
+		while(k <= n) {
+			var b = line[k];
+			if(inBlockComment) {
+				if(b == '*'# && k < n && line[k + 1] == '/'#) {
+					inBlockComment = false;
+					k += 2; continue;
+				}
+				k += 1; continue;
+			}
+			if(inStr != 0) {
+				if(b == 92/*\*/) { k += 2; continue; }
+				if(b == inStr) inStr = 0;
+				k += 1; continue;
+			}
+			if(b == '"'# || b == "'"#) { inStr = b; k += 1; continue; }
+			if(b == '/'# && k < n && line[k + 1] == '/'#) break;
+			if(b == '/'# && k < n && line[k + 1] == '*'#) { inBlockComment = true; k += 2; continue; }
+			if(b == '{'#) {
+				_table.push(stack, { line = r; level = #stack + 1 });
+			} elseif(b == '}'# && #stack > 0) {
+				var top = _table.pop(stack);
+				if(r > top.line) {
+					_table.push(regions, { startLine = top.line; endLine = r; level = top.level });
+				}
+			}
+			k += 1;
+		}
+	}
+	return regions;
+};
+
+// 按指定层级（1..8 或 0=全部）折叠/展开
+applyFoldLevel = function(view, level, collapse) {
+	if(!view || !view.doc) return 0;
+	var regions = computeFoldRegions(view.doc, view.doc.lang);
+	var affected = 0;
+	for(i = 1; #regions; 1) {
+		var rg = regions[i];
+		if(level == 0 || rg.level == level) {
+			if(collapse) view.foldedLines[rg.startLine] = rg.endLine;
+			else view.foldedLines[rg.startLine] = null;
+			affected += 1;
+		}
+	}
+	return affected;
+};
+
+// ============================================================
+// 2. 括号匹配与选中括号间内容
+// ============================================================
+var _OPEN_BRACES  = { [40/*(*/] = 41; [91/*[*/] = 93; [123/*{*/] = 125 };
+var _CLOSE_BRACES = { [41/*)*/] = 40; [93/*]*/] = 91; [125/*}*/] = 123 };
+
+findMatchingBrace = function(doc, caretOff) {
+	if(!doc) return null;
+	var text = doc.getText();
+	var n = #text;
+	if(n == 0) return null;
+
+	// 检查光标右侧或左侧字符
+	var pos1 = null;
+	var ch = null;
+	if(caretOff < n) {
+		var b = text[caretOff + 1];
+		if(_OPEN_BRACES[b] || _CLOSE_BRACES[b]) { pos1 = caretOff + 1; ch = b; }
+	}
+	if(!pos1 && caretOff > 0) {
+		var b = text[caretOff];
+		if(_OPEN_BRACES[b] || _CLOSE_BRACES[b]) { pos1 = caretOff; ch = b; }
+	}
+	if(!pos1) return null;
+
+	if(_OPEN_BRACES[ch]) {
+		var target = _OPEN_BRACES[ch];
+		var depth = 0;
+		for(i = pos1; n; 1) {
+			if(text[i] == ch) depth += 1;
+			elseif(text[i] == target) {
+				depth -= 1;
+				if(depth == 0) return { openOff = pos1 - 1; closeOff = i - 1 };
+			}
+		}
+	} elseif(_CLOSE_BRACES[ch]) {
+		var target = _CLOSE_BRACES[ch];
+		var depth = 0;
+		for(i = pos1; 1; -1) {
+			if(text[i] == ch) depth += 1;
+			elseif(text[i] == target) {
+				depth -= 1;
+				if(depth == 0) return { openOff = i - 1; closeOff = pos1 - 1 };
+			}
+		}
+	}
+	return null;
+};
+
+// ============================================================
+// 3. XML / HTML 成对标签匹配（对标 xmlMatchedTagsHighlighter）
+// ============================================================
+findMatchingXmlTag = function(doc, caretOff) {
+	if(!doc) return null;
+	var text = doc.getText();
+	var n = #text;
+	if(n == 0) return null;
+
+	// 向左找到 '<'，向右找到 '>'
+	var p = _math.min(n, caretOff + 1);
+	var lt = p;
+	while(lt >= 1 && text[lt] != '<'# && text[lt] != '>'#) lt -= 1;
+	if(lt < 1 || text[lt] != '<'#) return null;
+	var gt = _string.indexOf(text, ">", lt + 1);
+	if(!gt) return null;
+
+	var tagRaw = _string.slice(text, lt, gt);
+	if(_string.endWith(tagRaw, "/>")) return null; // 自闭合
+
+	var isClose = _string.startWith(tagRaw, "</");
+	var afterOpen = _string.slice(tagRaw, isClose ? 3 : 2);
+	var tagName = _string.match(afterOpen, "^([A-Za-z0-9_:-]+)");
+	if(!tagName) return null;
+
+	var re = _rx.compile("</?" ++ tagName ++ "(?=[\s/>])[^>]*>", { ignoreCase = true });
+	if(!re) return null;
+	var all = re.findAll(text);
+	re.free();
+
+	var myIdx = null;
+	for(i = 1; #all; 1) {
+		if(all[i].start == lt - 1) { myIdx = i; break; }
+	}
+	if(!myIdx) return null;
+
+	if(!isClose) {
+		var depth = 0;
+		for(i = myIdx; #all; 1) {
+			var seg = _string.slice(text, all[i].start + 1, all[i].end);
+			if(_string.endWith(seg, "/>")) continue;
+			if(_string.startWith(seg, "</")) {
+				depth -= 1;
+				if(depth == 0) {
+					return { openStart = all[myIdx].start; openEnd = all[myIdx].end; closeStart = all[i].start; closeEnd = all[i].end; tagName = tagName };
+				}
+			} else depth += 1;
+		}
+	} else {
+		var depth = 0;
+		for(i = myIdx; 1; -1) {
+			var seg = _string.slice(text, all[i].start + 1, all[i].end);
+			if(_string.endWith(seg, "/>")) continue;
+			if(_string.startWith(seg, "</")) depth += 1;
+			else {
+				depth -= 1;
+				if(depth == 0) {
+					return { openStart = all[i].start; openEnd = all[i].end; closeStart = all[myIdx].start; closeEnd = all[myIdx].end; tagName = tagName };
+				}
+			}
+		}
+	}
+	return null;
+};
+
+// ============================================================
+// 4. 智能高亮（SmartHighlighter）、自动闭合配对符号与可见区 URL 热区扫描
+// ============================================================
+computeSmartHighlights = function(doc, word, ignoreCase) {
+	if(!doc || !word || #word < 2) return {};
+	var re = _rx.compile(word, { mode = "normal"; wholeWord = true; ignoreCase = ignoreCase });
+	if(!re) return {};
+	var ms = re.findAll(doc.getText(), 2000);
+	re.free();
+	var out = {};
+	for(i = 1; #ms; 1) _table.push(out, { startOff = ms[i].start; endOff = ms[i].end });
+	return out;
+};
+
+var _AUTO_CLOSE_MAP = { ["("] = ")"; ["["] = "]"; ["{"] = "}"; ['"'] = '"'; ["'"] = "'" };
+getAutoClosePair = function(typedChar) {
+	return _AUTO_CLOSE_MAP[typedChar];
+};
+
+scanVisibleHotspots = function(doc, startLine, endLine) {
+	if(!doc) return {};
+	var sOff = doc.getLineByteRange(startLine);
+	var _, eOff = doc.getLineByteRange(endLine);
+	var chunk = doc.slice(sOff, eOff);
+	if(#chunk == 0) return {};
+	var re = _rx.compile('(?:https?|ftp|file)://[^\\s<>"\'()]+|mailto:[^\\s<>"\'()]+', { ignoreCase = true });
+	if(!re) return {};
+	var ms = re.findAll(chunk, 200);
+	re.free();
+	var out = {};
+	for(i = 1; #ms; 1) {
+		_table.push(out, {
+			startOff = sOff + ms[i].start;
+			endOff = sOff + ms[i].end;
+			url = _string.slice(chunk, ms[i].start + 1, ms[i].end);
+		});
+	}
+	return out;
+};
+
+// ============================================================
+// 5. 自动补全与函数参数提示（直读 Notepad++ 34 份 APIs/*.xml + 文档词频 + 路径）
+// ============================================================
+var _parseAttr = function(tag, name) {
+	return _string.match(tag, name ++ '="([^"]*)"');
+};
+
+var _eachXmlBlock2 = function(xml, tagName, cb) {
+	var openPrefix = "<" ++ tagName ++ " ";
+	var closeTag = "</" ++ tagName ++ ">";
+	var pos = 1;
+	while(true) {
+		var s, e = _string.indexOf(xml, openPrefix, pos);
+		if(!s) break;
+		var gt = _string.indexOf(xml, ">", e + 1);
+		if(!gt) break;
+		if(gt > 1 && xml[gt - 1] == '/'#) {
+			cb(_string.slice(xml, e + 1, gt - 2), "", true);
+			pos = gt + 1;
+			continue;
+		}
+		var cs, ce = _string.indexOf(xml, closeTag, gt + 1);
+		if(!cs) break;
+		cb(_string.slice(xml, e + 1, gt - 1), _string.slice(xml, gt + 1, cs - 1), false);
+		pos = ce + 1;
+	}
+};
+
+class AutoCompleter {
+	ctor() {
+		this.apis = {}; // lang -> { words = {}, funcs = { name -> { overloads = {} } }, ignoreCase }
+	};
+
+	loadNppApiXml = function(xmlPath, langName) {
+		if(!xmlPath || !..io.exist(xmlPath)) return false;
+		var xml = ..string.load(xmlPath);
+		if(!xml) return false;
+		var sp = ..io.splitpath(xmlPath);
+		var lname = _string.lower(langName || (sp ? sp.name : "plain"));
+
+		var envTag = _string.match(xml, "\<Environment\s+([^>]+)\>");
+		var icase = envTag ? (_parseAttr(envTag, "ignoreCase") == "yes") : false;
+		var words = {};
+		var funcs = {};
+
+		_eachXmlBlock2(xml, "KeyWord", function(kAttrs, kBody, selfClosed) {
+			var kn = _parseAttr(kAttrs, "name");
+			if(!kn) return;
+			_table.push(words, kn);
+			if(!selfClosed && _parseAttr(kAttrs, "func") == "yes") {
+				var overloads = {};
+				_eachXmlBlock2(kBody, "Overload", function(oAttrs, oBody) {
+					var retVal = _parseAttr(oAttrs, "retVal") || "";
+					var descr = _parseAttr(oAttrs, "descr") || "";
+					var params = {};
+					for pTag in _string.gmatch(oBody, "\<Param\s+([^>]+)\>") {
+						var pn = _parseAttr(pTag, "name");
+						if(pn) _table.push(params, pn);
+					}
+					_table.push(overloads, {
+						retVal = retVal;
+						descr = descr;
+						params = params;
+						signature = retVal ++ (#retVal > 0 ? " " : "") ++ kn ++ "(" ++ _string.join(params, ", ") ++ ")";
+					});
+				});
+				funcs[icase ? _string.lower(kn) : kn] = { name = kn; overloads = overloads };
+			}
+		});
+		this.apis[lname] = { words = words; funcs = funcs; ignoreCase = icase };
+		return true;
+	};
+
+	loadApisFromDir = function(dirPath) {
+		if(!dirPath || !..io.exist(dirPath)) return 0;
+		import fsys;
+		var loaded = 0;
+		fsys.enum(dirPath, "*.xml", function(d, filename, fullpath) {
+			if(fullpath && this.loadNppApiXml(fullpath)) loaded += 1;
+		}, false);
+		return loaded;
+	};
+
+	// 汇总 API 补全 + 当前文档词频补全
+	suggest = function(doc, lang, prefix, maxItems) {
+		if(!prefix || #prefix == 0) return {};
+		maxItems = maxItems || 30;
+		var lp = _string.lower(prefix);
+		var seen = {};
+		var results = {};
+
+		var api = this.apis[_string.lower(lang || "")];
+		if(api) {
+			for(i = 1; #api.words; 1) {
+				var w = api.words[i];
+				if(!seen[w] && _string.startWith(_string.lower(w), lp)) {
+					seen[w] = true;
+					_table.push(results, { text = w; kind = api.funcs[api.ignoreCase ? _string.lower(w) : w] ? "function" : "keyword" });
+					if(#results >= maxItems) return results;
+				}
+			}
+		}
+		// 扫描当前文档单词补充（大文件限前 256KB）
+		if(doc) {
+			var sample = doc.slice(0, _math.min(doc.length(), 262144));
+			for w in _string.gmatch(sample, "[A-Za-z_][A-Za-z0-9_]+") {
+				if(!seen[w] && w != prefix && _string.startWith(_string.lower(w), lp)) {
+					seen[w] = true;
+					_table.push(results, { text = w; kind = "word" });
+					if(#results >= maxItems) break;
+				}
+			}
+		}
+		return results;
+	};
+
+	getCalltip = function(lang, funcName, overloadIdx) {
+		var api = this.apis[_string.lower(lang || "")];
+		if(!api) return null;
+		var f = api.funcs[api.ignoreCase ? _string.lower(funcName) : funcName];
+		if(!f || !f.overloads || #f.overloads == 0) return null;
+		var idx = overloadIdx || 1;
+		if(idx < 1) idx = #f.overloads;
+		if(idx > #f.overloads) idx = 1;
+		return {
+			index = idx;
+			total = #f.overloads;
+			overload = f.overloads[idx];
+		};
+	};
+}

@@ -1,0 +1,125 @@
+// tests/test_p4_audit_regressions.aardio
+// 代码审计 P0 & P1 全量缺陷专项回归测试套件（防回退棘轮）
+
+import ditnotepad.core.piece_tree;
+import ditnotepad.core.encoding;
+import ditnotepad.editor.editor_view;
+import ditnotepad.ops.text_ops;
+import ditnotepad.search.search_service;
+import ditnotepad.lang.lexer_engine;
+import ditnotepad.lang.code_intelligence;
+import ditnotepad.persistence.session_config;
+import ditnotepad.ui.workspace_model;
+import ditnotepad.ui.docking_panels;
+
+var assert = function(cond, msg) {
+	if(!cond) error("AUDIT REGRESSION FAILED: " ++ tostring(msg), 2);
+};
+
+// [P0-1] 11.2MB 文件 deleteRange + insert 后行索引不得坍塌为 1 行
+var big11m = string.repeat(200000, '012345678901234567890123456789012345678901234567890123\r\n');
+var dBig = ditnotepad.core.PieceTree(big11m);
+assert(dBig.lineCount() == 200001, "P0-1 initial lineCount=200001");
+dBig.deleteRange(10, 2);
+dBig.insert(500, "X");
+assert(dBig.lineCount() == 200001, "P0-1 lineCount intact after delete+insert, got " ++ tostring(dBig.lineCount()));
+
+// [P1-10] PieceTree Undo 回到保存点后 dirty 必须恢复为 false
+var dDirty = ditnotepad.core.PieceTree("hello");
+assert(!dDirty.dirty, "P1-10 clean initially");
+dDirty.insert(5, " world");
+assert(dDirty.dirty, "P1-10 dirty after insert");
+assert(dDirty.undo(), "P1-10 undo");
+assert(!dDirty.dirty, "P1-10 clean after undo back to savepoint");
+
+// [P0-2] PieceTree 唯一 id 隔离跨文档缓存键
+var dA = ditnotepad.core.PieceTree("aaa");
+var dB = ditnotepad.core.PieceTree("bbb");
+assert(dA.id != dB.id, "P0-2 distinct PieceTree IDs");
+
+// [P0-4] 多光标连续两次输入不得错位
+var dMc = ditnotepad.core.PieceTree("foo bar foo");
+var vMc = ditnotepad.editor.EditorView("main", dMc);
+vMc.cursors = { { anchor = 0; caret = 3; wantCol = 0 }; { anchor = 8; caret = 11; wantCol = 0 } };
+vMc.insertText("ABCDEF");
+vMc.insertText("!");
+assert(dMc.getText() == "ABCDEF! bar ABCDEF!", "P0-4 multi-cursor 2nd edit exact, got: " ++ dMc.getText());
+
+// [P0-5] UTF-8 整字符 & \r\n 整对 Backspace（不切碎汉字/Emoji）
+var dBs = ditnotepad.core.PieceTree('A中🚀\r\n');
+var vBs = ditnotepad.editor.EditorView("main", dBs);
+vBs.setCursor(dBs.length());
+vBs.backspace(); // 删 \r\n
+assert(dBs.getText() == "A中🚀", "P0-5 backspace CRLF pair");
+vBs.backspace(); // 删 4字节 Emoji 🚀
+assert(dBs.getText() == "A中", "P0-5 backspace 4-byte emoji");
+vBs.backspace(); // 删 3字节 汉字 中
+assert(dBs.getText() == "A", "P0-5 backspace 3-byte CJK");
+
+// [P0-10] findInFiles 必须正确检索 UTF-16 LE 与 GBK 文件
+var tmpFif = io.fullpath("tests/_tmp/audit_fif");
+io.createDir(tmpFif);
+var u16Path = io.joinpath(tmpFif, "utf16_sample.txt");
+var gbkPath = io.joinpath(tmpFif, "gbk_sample.txt");
+string.save(u16Path, ditnotepad.core.encoding.encode('line1\r\nNEEDLE_U16 中文\r\n', "utf16_le"));
+string.save(gbkPath, ditnotepad.core.encoding.encode('第一行\r\n查找目标GBK\r\n', "gb2312"));
+var resU16 = ditnotepad.search.findInFiles(tmpFif, "NEEDLE_U16", { mode = "normal" });
+assert(resU16.totalHits == 1 && resU16.items[1].hits[1].line == 2, "P0-10 findInFiles hits UTF-16 LE line 2");
+var resGbk = ditnotepad.search.findInFiles(tmpFif, "查找目标GBK", { mode = "normal" });
+assert(resGbk.totalHits == 1 && resGbk.items[1].hits[1].line == 2, "P0-10 findInFiles hits GBK line 2");
+
+// [P0-11] 跨越 65536 字节边界的 UTF-8 中文不得误判为 ansi
+var straddle = string.repeat(65535, "a") ++ "中" ++ "bcd";
+assert(ditnotepad.core.encoding.detectEncoding(straddle) == "utf8", "P0-11 64KB UTF-8 straddle detected as utf8");
+
+// [P1-11] Shift-JIS 探测必须可达
+var sjisBytes = ditnotepad.core.encoding.encode("こんにちは、日本語のテストです。", "shift_jis");
+assert(ditnotepad.core.encoding.detectEncoding(sjisBytes) == "shift_jis", "P1-11 Shift-JIS detection reachable");
+
+// [P1-1] 列编辑器 initial=0 不得被 0-is-falsy 覆盖为 1
+var dCol0 = ditnotepad.core.PieceTree('a\nb\nc');
+var vCol0 = ditnotepad.editor.EditorView("main", dCol0);
+vCol0.setColumnSelection(1, 1, 3, 1);
+ditnotepad.ops.columnEditorApply(vCol0, { mode = "number"; initial = 0; step = 1 });
+assert(dCol0.getText() == 'a0\nb1\nc2', "P1-1 column editor initial=0, got: " ++ dCol0.getText());
+
+// [P1-15] convertCase("random") 必须产出混合大小写（不再全小写）
+var randOut = ditnotepad.ops.convertCase("abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ", "random");
+assert(randOut != string.lower(randOut) && randOut != string.upper(randOut), "P1-15 random case produces mixed case");
+
+// [P1-3] computeFoldRegions 跳过转义引号 \" 不得破坏折叠层级
+var dFoldEsc = ditnotepad.core.PieceTree('void f() {\r\n  var s = "hello \\" { world";\r\n}\r\n');
+var fRegs = ditnotepad.lang.computeFoldRegions(dFoldEsc, "cpp");
+assert(#fRegs == 1 && fRegs[1].startLine == 1 && fRegs[1].endLine == 3, "P1-3 escaped quote in fold regions");
+
+// [P1-6] UDL 空行注释不得误捕 "01"，且 serializeUdlXml 必须转义特殊字符
+var udlEmpty = '<NotepadPlus><UserLang name="T&amp;1" ext="t1" udlVersion="2.1">'
+	++ '<KeywordLists><Keywords name="Comments">00 01 02 03/* 04*/</Keywords></KeywordLists>'
+	++ '</UserLang></NotepadPlus>';
+var udlParsed = ditnotepad.lang.parseUdlXml(udlEmpty);
+assert(udlParsed["T&amp;1"].lineComment == "" && udlParsed["T&amp;1"].blockOpen == "/*", "P1-6 UDL empty lineComment not '01'");
+var escXml = ditnotepad.lang.serializeUdlXml({ name = 'A<B>&"C"'; lineComment = "<#" });
+assert(string.indexOf(escXml, "&lt;#") != null && string.indexOf(escXml, "&amp;") != null, "P1-6 UDL XML escaped");
+
+// [P1-7] multiSelectNext 必须连续命中第 2、3 个匹配
+var dMsn = ditnotepad.core.PieceTree("foo 1 foo 2 foo 3");
+var vMsn = ditnotepad.editor.EditorView("main", dMsn);
+vMsn.setSelection(0, 3);
+assert(ditnotepad.search.multiSelectNext(vMsn, false, true, false), "P1-7 2nd hit");
+assert(ditnotepad.search.multiSelectNext(vMsn, false, true, false), "P1-7 3rd hit");
+assert(#vMsn.cursors == 3, "P1-7 3 cursors selected");
+
+// [P1-12] SessionManager 恢复必须保留光标位置，且拒绝越界 backupPath
+var tmpSes = io.fullpath("tests/_tmp/audit_ses");
+io.createDir(tmpSes);
+var wbS = ditnotepad.ui.WorkspaceModel();
+wbS.newDocument("0123456789abcdef");
+wbS.mainView.setSelection(4, 10);
+var smS = ditnotepad.persistence.SessionManager(tmpSes);
+assert(smS.saveSnapshot(wbS), "P1-12 saveSnapshot");
+var wbR = ditnotepad.ui.WorkspaceModel();
+assert(smS.restoreSnapshot(wbR) == 1, "P1-12 restoreSnapshot");
+var rc = wbR.mainView.primaryCursor();
+assert(rc.anchor == 4 && rc.caret == 10, "P1-12 restored caret preserved after activateTab");
+
+io.print("[PASS] test_p4_audit_regressions: All Critical(P0) & High(P1) audit fixes verified!");

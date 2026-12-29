@@ -1,0 +1,90 @@
+// tests/test_p2_search_and_ops.aardio
+// P2 双架构验收：Search/Mark/BookMark(10)/5色Token/Multi-Select/Find in Files(真实 N++ 源码树)/27 行操作/14 排序/8 大小写/8 空白/列编辑器/脱敏/Hash
+
+import ditnotepad.core.piece_tree;
+import ditnotepad.editor.editor_view;
+import ditnotepad.ops.text_ops;
+import ditnotepad.search.search_service;
+
+var ops = ditnotepad.ops;
+var srch = ditnotepad.search;
+var assert = function(cond, msg) {
+	if(!cond) error("ASSERT FAILED: " ++ tostring(msg), 2);
+};
+
+// 1. 8 种大小写转换
+assert(ops.convertCase("hello WORLD", "upper") == "HELLO WORLD", "upper");
+assert(ops.convertCase("hello WORLD", "lower") == "hello world", "lower");
+assert(ops.convertCase("hello WORLD", "proper_force") == "Hello World", "proper_force");
+assert(ops.convertCase("hello WORLD", "proper_blend") == "Hello WORLD", "proper_blend");
+assert(ops.convertCase("hello WORLD. second SENTENCE!", "sentence_force") == "Hello world. Second sentence!", "sentence_force");
+assert(ops.convertCase("AbCd", "invert") == "aBcD", "invert");
+
+// 2. 8 种空白操作
+assert(ops.blankOperation('  abc  \r\n\tdef\t ', "trim_trailing") == '  abc\r\n\tdef', "trim_trailing");
+assert(ops.blankOperation('  abc  \r\n\tdef\t ', "trim_leading") == 'abc  \r\ndef\t ', "trim_leading");
+assert(ops.blankOperation('  a \r\n b  ', "trim_both_and_eol_to_space") == "a b", "trim_both_and_eol_to_space");
+assert(ops.blankOperation('\tab\r\n', "tab_to_space", 4) == '    ab\r\n', "tab_to_space");
+assert(ops.blankOperation('    ab\r\n', "space_to_tab_leading", 4) == '\tab\r\n', "space_to_tab_leading");
+
+// 3. 14 种排序 + 去重/空行/反转/合并/分割
+var numLines = '10\r\n-2\r\n3\r\n100\r\n';
+assert(ops.sortLines(numLines, "int", false) == '-2\r\n3\r\n10\r\n100\r\n', "sort int asc");
+assert(ops.sortLines(numLines, "int", true) == '100\r\n10\r\n3\r\n-2\r\n', "sort int desc");
+assert(ops.sortLines('3,5\r\n1,2\r\n10,1\r\n', "dec_comma", false) == '1,2\r\n3,5\r\n10,1\r\n', "sort dec_comma asc");
+assert(ops.sortLines('aaa\r\na\r\naa\r\n', "length", false) == 'a\r\naa\r\naaa\r\n', "sort length asc");
+assert(ops.lineOperation('a\r\nb\r\na\r\nb\r\nc', "remove_duplicate") == 'a\r\nb\r\nc', "remove_duplicate");
+assert(ops.lineOperation('a\r\na\r\nb\r\na', "remove_duplicate_consecutive") == 'a\r\nb\r\na', "remove_duplicate_consecutive");
+assert(ops.lineOperation('a\r\n   \r\nb\r\n\r\nc', "remove_empty_blank") == 'a\r\nb\r\nc', "remove_empty_blank");
+assert(ops.lineOperation('1\n2\n3', "reverse", { eol = '\n' }) == '3\n2\n1', "reverse lines");
+
+// 4. 5 种注释
+assert(ops.commentOperation('int a = 1;\nint b = 2;', "cpp", "line_comment") == '//int a = 1;\n//int b = 2;', "line_comment");
+assert(ops.commentOperation('//int a = 1;\n//int b = 2;', "cpp", "line_toggle") == 'int a = 1;\nint b = 2;', "line_toggle uncomment");
+assert(ops.commentOperation("hello", "html", "block_comment") == "<!--hello-->", "block_comment html");
+assert(ops.commentOperation("<!--hello-->", "html", "block_uncomment") == "hello", "block_uncomment html");
+
+// 5. 列块选区 + 列编辑器（Hex 补零递增）+ Multi-Select + 脱敏
+var colDoc = ditnotepad.core.PieceTree('item_\r\nitem_\r\nitem_\r\nitem_');
+var colView = ditnotepad.editor.EditorView("main", colDoc);
+colView.setColumnSelection(1, 5, 4, 5);
+assert(#colView.cursors == 4, "column selection creates 4 cursors");
+ops.columnEditorApply(colView, { mode = "number"; initial = 10; step = 2; base = 16; padMode = "zero" });
+assert(colDoc.getText() == 'item_0A\r\nitem_0C\r\nitem_0E\r\nitem_10', "column editor hex zero-pad: " ++ colDoc.getText());
+assert(colDoc.undo(), "column editor single undo");
+assert(colDoc.getText() == 'item_\r\nitem_\r\nitem_\r\nitem_', "column editor undone");
+
+// Multi-Select 全部匹配同步改名
+var msDoc = ditnotepad.core.PieceTree("foo = foo + foo;");
+var msView = ditnotepad.editor.EditorView("main", msDoc);
+msView.setSelection(0, 3);
+assert(srch.multiSelectAll(msView, false, true) == 3, "multiSelectAll found 3");
+msView.insertText("bar");
+assert(msDoc.getText() == "bar = bar + bar;", "multi-cursor edit synced");
+
+assert(ops.redactText("密码123 abc") == "█████ ███", "redactText");
+
+// 6. 12 项 Hash 工具（标准 NIST/RFC 测试向量）
+assert(ops.hashText("md5", "abc") == "900150983cd24fb0d6963f7d28e17f72", "MD5('abc')");
+assert(ops.hashText("sha1", "abc") == "a9993e364706816aba3e25717850c26c9cd0d89d", "SHA1('abc')");
+assert(ops.hashText("sha256", "abc") == "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad", "SHA256('abc')");
+assert(ops.hashText("sha512", "abc") == "ddaf35a193617abacc417349ae20413112e6fa4e89a97ea20a9eeee64b55d39a2192992a274fc1a836ba3c23a3feebbd454d4423643ce80e2a9ac94fa54ca49f", "SHA512('abc')");
+
+// 7. 书签 10 项操作 + 5 色 Token 样式 + 字符范围查找
+var bmDoc = ditnotepad.core.PieceTree('keep1\r\ndel_me\r\nkeep2\r\ndel_me2\r\n中文行');
+srch.markAll(bmDoc, "del_me\d*", { mode = "regex" }, 2, true);
+assert(bmDoc.bookmarks[2] && bmDoc.bookmarks[4], "markAll with bookmarkLines");
+assert(srch.bookmarkNavigate(bmDoc, 1, false) == 2, "bookmark next");
+assert(srch.copyStyledText(bmDoc, 2) == 'del_me\r\ndel_me2', "copyStyledText style 2");
+assert(srch.bookmarkRemoveLines(bmDoc, false) == 2, "bookmarkRemoveLines");
+assert(bmDoc.getText() == 'keep1\r\nkeep2\r\n中文行', "removed bookmarked lines");
+var nonAsciiPos = srch.findCharInRange(bmDoc, 0, 0, 0, true);
+assert(nonAsciiPos != null && nonAsciiPos > 10, "findCharInRange non-ASCII");
+
+// 8. 高速 Find in Files（在真实项目 lib/ditnotepad 目录检索 + 二次过滤）
+var fifRes = srch.findInFiles("lib/ditnotepad", "D2DRenderer|PieceTree", { mode = "regex"; filters = "*.aardio" });
+assert(fifRes != null && fifRes.filesSearched >= 5 && fifRes.totalHits >= 4, "findInFiles hits=" ++ tostring(fifRes.totalHits));
+var subRes = srch.findInResults(fifRes, "PieceTree", { mode = "normal" });
+assert(subRes.totalHits >= 1 && subRes.totalHits <= fifRes.totalHits, "findInResults filter");
+
+io.print("[PASS] test_p2_search_and_ops: 8 cases + 8 blanks + 14 sorts + col-editor + multi-cursor + 4 hashes + bookmarks + FindInFiles(" ++ tostring(fifRes.totalHits) ++ " hits) OK");

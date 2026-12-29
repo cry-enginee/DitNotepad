@@ -1,0 +1,465 @@
+// lib/ditnotepad/persistence/session_config.aardio
+// P4 持久化、可靠性与设置中心：
+// 1) 24 页 Preferences 完整配置持久化（含畸形文件安全回退）
+// 2) 周期快照与崩溃无损恢复（含未命名 new # 缓冲、光标/滚动/书签/折叠/固定/颜色）
+// 3) Shortcut Mapper（5 页快捷键映射与冲突检测）
+// 4) 多语言本地化（内置中/英 + 直读 Notepad++ 96 套 nativeLang/*.xml）
+// 5) 实时文件监控（tail -f）与 UAC 提权保存命令封装
+
+import JSON;
+import ditnotepad.core.encoding;
+
+namespace ditnotepad.persistence;
+
+var _string = ..string;
+var _table = ..table;
+var _raw = ..raw;
+var _json = ..JSON;
+var _enc = ..ditnotepad.core.encoding;
+var _k32 = _raw.loadDll("kernel32.dll");
+var _apiMoveFileExW = _k32.api("MoveFileExW", "bool(ustring src, ustring dst, INT flags)");
+
+// P0-7 修复：真正原子写盘（校验 tmp 写入成功后再 MoveFileExW 替换，失败绝不删除原文件）
+var _atomicSaveFile = function(dstPath, content) {
+	var tmp = dstPath ++ "." ++ tostring(..time.tick()) ++ ".tmp";
+	if(!..string.save(tmp, content)) return false;
+	var moved = _apiMoveFileExW(tmp, dstPath, 0x00000001/*REPLACE_EXISTING*/ | 0x00000008/*WRITE_THROUGH*/);
+	if(!moved) {
+		..io.remove(tmp);
+		return false;
+	}
+	return true;
+};
+
+var _isPathInsideDir = function(filePath, dirPath) {
+	if(!filePath || !dirPath) return false;
+	var fp = _string.lower(..io.fullpath(filePath));
+	var dp = _string.lower(..io.fullpath(dirPath));
+	if(!_string.endWith(dp, '\\')) dp = dp ++ '\\';
+	return _string.startWith(fp, dp);
+};
+
+// ============================================================
+// 1. 24 页 Preferences 默认配置（与 Notepad++ PreferenceDlg 24 页严格对应）
+// ============================================================
+PREFERENCE_PAGES = {
+	"General"; "Toolbar"; "Tab Bar"; "Editing 1"; "Editing 2"; "Dark Mode";
+	"Margins/Border/Edge"; "New Document"; "Default Directory"; "Recent Files History";
+	"File Association"; "Language"; "Indentation"; "Highlighting"; "Print"; "Searching";
+	"Backup"; "Auto-Completion"; "Multi-Instance & Date"; "Delimiter"; "Performance";
+	"Cloud & Link"; "Search Engine"; "MISC.";
+};
+
+var _defaultPreferences = function() {
+	return {
+		general = { localization = "chineseSimplified"; hideMenuBar = false; showStatusBar = true };
+		toolbar = { iconSet = "fluent_small"; colorScheme = "default"; visible = true };
+		tabBar = { multiLine = false; vertical = false; showCloseBtn = true; doubleClickClose = false; reduce = false; pinEnabled = true };
+		editing1 = { lineWrapMethod = "default"; caretWidth = 2; caretBlinkRate = 600; smoothFont = true; virtualSpace = true };
+		editing2 = { multiEditing = true; changeHistory = "marginIndicator"; selectedTextScroll = true; eolCustomColor = false };
+		darkMode = { mode = "dark"; tone = "black"; followWindows = false; themeName = "DarkModeDefault" };
+		margins = { lineNumber = true; dynamicWidth = true; bookmark = true; folderStyle = "box"; verticalEdgeCols = { 80; 120 } };
+		newDoc = { defaultEol = "CRLF"; defaultEncoding = "utf8"; defaultLang = "plain" };
+		defaultDir = { mode = "followCurrent"; customDir = "" };
+		recentFiles = { maxCount = 30; inSubmenu = false; maxDispLen = 0 };
+		fileAssoc = { extensions = {} };
+		language = { compactMenu = true; excludedLangs = {} };
+		indentation = { tabSize = 4; replaceBySpace = false; autoIndent = "advanced" };
+		highlighting = { smartHighlight = true; matchCase = false; wholeWord = true; matchTags = true; matchBraces = true };
+		print = { colorMode = "wysiwyg"; printLineNumber = true; headerLeft = "$(FULL_CURRENT_PATH)"; footerRight = "Page $(CURRENT_PRINTING_PAGE)" };
+		searching = { fillFindWithSel = true; wrapAround = true; monospacedFont = true; stayOpenAfterFind = false };
+		backup = { snapshotEnabled = true; snapshotIntervalMs = 7000; backupOnSave = "none"; customBackupDir = "" };
+		autoCompletion = { enabled = true; fromNthChar = 1; funcParamsHint = true; autoCloseParens = true; autoCloseQuotes = true; autoCloseHtml = true };
+		multiInstance = { mode = "mono"; dateTimeFormat = "%Y-%m-%d %H:%M:%S" };
+		delimiter = { open = "("; close = ")"; multiLine = false };
+		performance = { largeFileThresholdMB = 200; disableWordWrap = true; disableAutoComplete = true; disableSmartHighlight = true; disableUrlDetect = true; suppress2GBWarning = false };
+		cloudLink = { cloudPath = ""; clickableLinks = true; uriSchemes = "http: https: ftp: mailto: file:" };
+		searchEngine = { provider = "duckduckgo"; customUrl = "" };
+		misc = { directWriteEngine = "direct2d"; autoDetectEncoding = true; fileStatusAutoDetect = true; sessionExt = ".session" };
+	};
+};
+
+class ConfigStore {
+	ctor(configDir) {
+		this.configDir = configDir || ..io.fullpath("config");
+		..io.createDir(this.configDir);
+		this.configPath = ..io.joinpath(this.configDir, "config.json");
+		this.prefs = _defaultPreferences();
+		this.dockLayout = null;
+	};
+
+	load = function() {
+		if(!..io.exist(this.configPath)) return true, "default";
+		var raw = ..string.load(this.configPath);
+		if(!raw || #raw == 0) return true, "default";
+		var ok, parsed = call(_json.parse, _json, raw);
+		if(!ok || ..type(parsed) != "table") {
+			// 畸形配置优雅回退默认配置不崩溃
+			this.prefs = _defaultPreferences();
+			return false, "corrupted_fallback_default";
+		}
+		var def = _defaultPreferences();
+		for(sec, tbl in def) {
+			if(parsed.prefs && ..type(parsed.prefs[sec]) == "table") {
+				for(k, v in parsed.prefs[sec]) tbl[k] = v;
+			}
+		}
+		this.prefs = def;
+		this.dockLayout = parsed.dockLayout;
+		return true;
+	};
+
+	save = function(dockLayout) {
+		if(dockLayout) this.dockLayout = dockLayout;
+		..io.createDir(this.configDir);
+		var payload = _json.stringify({
+			version = "1.0";
+			prefs = this.prefs;
+			dockLayout = this.dockLayout;
+		}, true);
+		return _atomicSaveFile(this.configPath, payload);
+	};
+}
+
+// ============================================================
+// 2. 周期快照与崩溃无损恢复（SnapshotBackupManager）
+// ============================================================
+class SessionManager {
+	ctor(dataDir) {
+		this.dataDir = dataDir || ..io.fullpath("config");
+		this.backupDir = ..io.joinpath(this.dataDir, "backup");
+		this.sessionPath = ..io.joinpath(this.dataDir, "session.json");
+		..io.createDir(this.backupDir);
+	};
+
+	// 执行周期快照（保存所有脏命名/未命名缓冲 + 会话状态）
+	saveSnapshot = function(workspace) {
+		if(!workspace) return false;
+		..io.createDir(this.backupDir);
+
+		var serializeTabs = function(tabs, view, viewName) {
+			var list = {};
+			for(i = 1; #tabs; 1) {
+				var b = tabs[i];
+				var bakPath = "";
+				if(b.doc.dirty || b.isUntitled) {
+					var safeName = _string.replace(b.title || ("doc_" ++ tostring(b.id)), '[\\\\/:*?"<>|]', "_");
+					bakPath = ..io.joinpath(this.backupDir, safeName ++ "." ++ tostring(b.id) ++ ".bak");
+					if(_atomicSaveFile(bakPath, b.doc.getText())) {
+						b.backupFilePath = bakPath;
+					} else {
+						bakPath = "";
+					}
+				}
+				var bms = {};
+				for(r, v in b.doc.bookmarks) { if(v) _table.push(bms, r); }
+				var savedVs = (b.viewStates && viewName) ? b.viewStates[viewName] : null;
+				var cur = (view && view.doc == b.doc)
+					? view.primaryCursor()
+					: ((savedVs && savedVs.cursors && savedVs.cursors[1]) ? savedVs.cursors[1] : { anchor = 0; caret = 0 });
+				var scrLine = (view && view.doc == b.doc)
+					? view.scrollLine
+					: ((savedVs && savedVs.scrollLine) ? savedVs.scrollLine : 1);
+				_table.push(list, {
+					title = b.title;
+					filePath = b.filePath;
+					isUntitled = b.isUntitled;
+					dirty = b.doc.dirty;
+					backupPath = bakPath;
+					encoding = b.doc.encoding;
+					eol = (b.doc.eol == '\n') ? "LF" : ((b.doc.eol == '\r') ? "CR" : "CRLF");
+					lang = b.doc.lang;
+					pinned = b.pinned;
+					tabColor = b.tabColor;
+					wordWrap = b.wordWrap;
+					rtl = b.rtl;
+					anchor = cur.anchor;
+					caret = cur.caret;
+					scrollLine = scrLine;
+					bookmarks = bms;
+				});
+			}
+			return list;
+		};
+
+		var data = {
+			activeView = workspace.activeViewName;
+			mainActiveIdx = workspace.mainActiveIdx;
+			subActiveIdx = workspace.subActiveIdx;
+			splitVisible = workspace.splitVisible;
+			splitOrientation = workspace.splitOrientation;
+			mainTabs = serializeTabs(workspace.mainTabs, workspace.mainView, "main");
+			subTabs = serializeTabs(workspace.subTabs, workspace.subView, "sub");
+		};
+		var raw = _json.stringify(data, true);
+		return _atomicSaveFile(this.sessionPath, raw);
+	};
+
+	// P1-12 修复：安全校验 backupPath 必须在 backupDir 内，且在 activateTab 之后恢复光标与滚动位置
+	restoreSnapshot = function(workspace) {
+		if(!workspace || !..io.exist(this.sessionPath)) return 0;
+		var raw = ..string.load(this.sessionPath);
+		if(!raw || #raw == 0) return 0;
+		var ok, data = call(_json.parse, _json, raw);
+		if(!ok || ..type(data) != "table") return 0;
+
+		var restored = 0;
+		var savedViewStates = {};
+		var restoreList = function(items, targetViewName) {
+			if(!items) return;
+			workspace.activeViewName = targetViewName;
+			for(i = 1; #items; 1) {
+				var it = items[i];
+				var eolStr = (it.eol == "LF") ? '\n' : ((it.eol == "CR") ? '\r' : '\r\n');
+				var buf = null;
+				if(it.backupPath && #it.backupPath > 0 && _isPathInsideDir(it.backupPath, this.backupDir) && ..io.exist(it.backupPath)) {
+					var bakText = ..string.load(it.backupPath) || "";
+					buf = workspace.newDocument(bakText, {
+						title = it.title;
+						filePath = it.filePath || "";
+						encoding = it.encoding || "utf8";
+						eol = eolStr;
+						lang = it.lang || "plain";
+					});
+					buf.isUntitled = it.isUntitled ? true : false;
+					if(it.dirty) {
+						buf.doc.version += 1;
+						buf.doc.savePointUndoLen = -1;
+						buf.doc.dirty = true;
+					}
+				} elseif(it.filePath && #it.filePath > 0 && ..io.exist(it.filePath)) {
+					buf = workspace.openFile(it.filePath, it.encoding);
+				}
+				if(buf) {
+					buf.pinned = it.pinned ? true : false;
+					buf.tabColor = it.tabColor || 0;
+					buf.wordWrap = it.wordWrap ? true : false;
+					buf.rtl = it.rtl ? true : false;
+					if(it.bookmarks) {
+						for(bi = 1; #it.bookmarks; 1) buf.doc.bookmarks[it.bookmarks[bi]] = true;
+					}
+					var vs = {
+						anchor = (it.anchor !== null) ? it.anchor : 0;
+						caret = (it.caret !== null) ? it.caret : 0;
+						scrollLine = it.scrollLine || 1;
+					};
+					if(!buf.viewStates) buf.viewStates = {};
+					buf.viewStates[targetViewName] = {
+						scrollLine = vs.scrollLine;
+						scrollX = 0.0;
+						cursors = { { anchor = vs.anchor; caret = vs.caret; wantCol = 0 } };
+						foldedLines = {};
+					};
+					var tView = (targetViewName == "sub") ? workspace.subView : workspace.mainView;
+					if(tView && tView.doc == buf.doc) {
+						tView.setSelection(vs.anchor, vs.caret);
+						tView.scrollLine = vs.scrollLine;
+					}
+					savedViewStates[targetViewName ++ ":" ++ tostring(i)] = vs;
+					restored += 1;
+				}
+			}
+		};
+
+		restoreList(data.mainTabs, "main");
+		restoreList(data.subTabs, "sub");
+		workspace.splitVisible = data.splitVisible ? true : false;
+		workspace.splitOrientation = data.splitOrientation || "vertical";
+		if(data.mainActiveIdx && data.mainActiveIdx >= 1 && data.mainActiveIdx <= #workspace.mainTabs) {
+			workspace.activateTab("main", data.mainActiveIdx);
+			var st = savedViewStates["main:" ++ tostring(data.mainActiveIdx)];
+			if(st) {
+				workspace.mainView.setSelection(st.anchor, st.caret);
+				workspace.mainView.scrollLine = st.scrollLine;
+			}
+		}
+		if(data.subActiveIdx && data.subActiveIdx >= 1 && data.subActiveIdx <= #workspace.subTabs) {
+			workspace.activateTab("sub", data.subActiveIdx);
+			var st = savedViewStates["sub:" ++ tostring(data.subActiveIdx)];
+			if(st) {
+				workspace.subView.setSelection(st.anchor, st.caret);
+				workspace.subView.scrollLine = st.scrollLine;
+			}
+		}
+		if(data.activeView == "sub" && workspace.splitVisible) workspace.activeViewName = "sub";
+		else workspace.activeViewName = "main";
+		return restored;
+	};
+}
+
+// ============================================================
+// 3. Shortcut Mapper（5 页快捷键管理与冲突检测）
+// ============================================================
+class ShortcutMapper {
+	ctor() {
+		this.categories = { "Main menu"; "Macros"; "Run commands"; "Plugin commands"; "Scintilla commands" };
+		this.bindings = {
+			{ id = "file.new";      cat = "Main menu"; name = "New";         keys = "Ctrl+N" };
+			{ id = "file.open";     cat = "Main menu"; name = "Open...";     keys = "Ctrl+O" };
+			{ id = "file.save";     cat = "Main menu"; name = "Save";        keys = "Ctrl+S" };
+			{ id = "file.saveAll";  cat = "Main menu"; name = "Save All";    keys = "Ctrl+Shift+S" };
+			{ id = "file.close";    cat = "Main menu"; name = "Close";       keys = "Ctrl+W" };
+			{ id = "edit.undo";     cat = "Main menu"; name = "Undo";        keys = "Ctrl+Z" };
+			{ id = "edit.redo";     cat = "Main menu"; name = "Redo";        keys = "Ctrl+Y" };
+			{ id = "edit.dupLine";  cat = "Scintilla commands"; name = "Duplicate Line"; keys = "Ctrl+D" };
+			{ id = "search.find";   cat = "Main menu"; name = "Find...";     keys = "Ctrl+F" };
+			{ id = "search.replace";cat = "Main menu"; name = "Replace...";  keys = "Ctrl+H" };
+			{ id = "search.fif";    cat = "Main menu"; name = "Find in Files..."; keys = "Ctrl+Shift+F" };
+			{ id = "search.goto";   cat = "Main menu"; name = "Go to...";    keys = "Ctrl+G" };
+			{ id = "search.bm";     cat = "Main menu"; name = "Toggle Bookmark"; keys = "Ctrl+F2" };
+			{ id = "view.full";     cat = "Main menu"; name = "Full Screen"; keys = "F11" };
+			{ id = "view.postit";   cat = "Main menu"; name = "Post-It";     keys = "F12" };
+		};
+	};
+
+	setShortcut = function(cmdId, newKeys) {
+		for(i = 1; #this.bindings; 1) {
+			if(this.bindings[i].id == cmdId) {
+				this.bindings[i].keys = newKeys || "";
+				return true;
+			}
+		}
+		return false;
+	};
+
+	findConflicts = function() {
+		var byKey = {};
+		var conflicts = {};
+		for(i = 1; #this.bindings; 1) {
+			var b = this.bindings[i];
+			var k = _string.upper(_string.trim(b.keys || ""));
+			if(#k > 0) {
+				if(!byKey[k]) byKey[k] = {};
+				_table.push(byKey[k], b);
+			}
+		}
+		for(k, list in byKey) {
+			if(#list > 1) conflicts[k] = list;
+		}
+		return conflicts;
+	};
+
+	filter = function(cat, query) {
+		var lq = query ? _string.lower(query) : "";
+		var out = {};
+		for(i = 1; #this.bindings; 1) {
+			var b = this.bindings[i];
+			if(cat && b.cat != cat) continue;
+			if(#lq > 0 && !_string.indexOf(_string.lower(b.name), lq) && !_string.indexOf(_string.lower(b.keys), lq)) continue;
+			_table.push(out, b);
+		}
+		return out;
+	};
+}
+
+// ============================================================
+// 4. 多语言本地化（内置中/英 + 直读 Notepad++ 96 套 nativeLang/*.xml）
+// ============================================================
+class I18nManager {
+	ctor() {
+		this.lang = "zh-CN";
+		this.dict = {
+			["zh-CN"] = {
+				file = "文件"; edit = "编辑"; search = "搜索"; view = "视图"; encoding = "编码";
+				language = "语言"; settings = "设置"; tools = "工具"; macro = "宏"; run = "运行";
+				plugins = "插件"; window = "窗口"; help = "帮助";
+				new_file = "新建"; open_file = "打开..."; save_file = "保存"; find = "查找..."; replace = "替换...";
+			};
+			["en-US"] = {
+				file = "File"; edit = "Edit"; search = "Search"; view = "View"; encoding = "Encoding";
+				language = "Language"; settings = "Settings"; tools = "Tools"; macro = "Macro"; run = "Run";
+				plugins = "Plugins"; window = "Window"; help = "Help";
+				new_file = "New"; open_file = "Open..."; save_file = "Save"; find = "Find..."; replace = "Replace...";
+			};
+		};
+		this.nppCmdStrings = {}; // cmdId -> localized text
+	};
+
+	loadNppNativeLangXml = function(xmlPath) {
+		if(!xmlPath || !..io.exist(xmlPath)) return 0;
+		var xml = ..string.load(xmlPath);
+		if(!xml) return 0;
+		var loaded = 0;
+		for tag in _string.gmatch(xml, "\<Item\s+([^>]+)\>") {
+			var id = _string.match(tag, 'id="([^"]+)"');
+			var name = _string.match(tag, 'name="([^"]+)"');
+			if(id && name) {
+				name = _string.replace(name, "&amp;", "&");
+				name = _string.replace(name, "&lt;", "<");
+				name = _string.replace(name, "&gt;", ">");
+				name = _string.replace(name, "&quot;", '"');
+				this.nppCmdStrings[id] = name;
+				loaded += 1;
+			}
+		}
+		return loaded;
+	};
+
+	t = function(key) {
+		var cur = this.dict[this.lang] || this.dict["en-US"];
+		return cur[key] || key;
+	};
+}
+
+// ============================================================
+// 5. 实时文件监控（tail -f）与增量同步
+// ============================================================
+class TailFileMonitor {
+	ctor() {
+		this.watches = {}; // path -> { buf, lastSize }
+	};
+
+	startMonitoring = function(buf) {
+		if(!buf || buf.isUntitled || !..io.exist(buf.filePath)) return false;
+		var f = ..io.open(buf.filePath, "rb");
+		var sz = f ? (f.size() || 0) : 0;
+		if(f) f.close();
+		buf.monitoring = true;
+		this.watches[buf.filePath] = { buf = buf; lastSize = sz };
+		return true;
+	};
+
+	stopMonitoring = function(buf) {
+		if(!buf) return;
+		buf.monitoring = false;
+		if(buf.filePath) this.watches[buf.filePath] = null;
+	};
+
+	// 定时轮询检查增量（无阻塞，支持多文件同时监控）
+	poll = function() {
+		var updated = 0;
+		for(path, info in this.watches) {
+			if(!..io.exist(path)) continue;
+			var f = ..io.open(path, "rb");
+			if(!f) continue;
+			var sz = f.size() || 0;
+			if(sz > info.lastSize) {
+				f.seek("set", info.lastSize);
+				var chunk = f.read(sz - info.lastSize);
+				f.close();
+				if(chunk && #chunk > 0) {
+					var encId = info.buf.doc.encoding || "utf8";
+					var decoded = (encId == "utf8") ? chunk : _enc.decode(chunk, encId);
+					var wasRo = info.buf.doc.readOnly;
+					info.buf.doc.readOnly = false;
+					info.buf.doc.insert(info.buf.doc.length(), decoded);
+					info.buf.doc.markSaved();
+					info.buf.doc.readOnly = wasRo;
+					info.lastSize = sz;
+					updated += 1;
+				}
+			} elseif(sz < info.lastSize) {
+				var fullRaw = f.read(-1) || "";
+				f.close();
+				var encId = info.buf.doc.encoding || "utf8";
+				var decodedFull = (encId == "utf8") ? fullRaw : _enc.decode(fullRaw, encId);
+				info.buf.doc.loadText(decodedFull, true);
+				info.lastSize = sz;
+				updated += 1;
+			} else {
+				f.close();
+			}
+		}
+		return updated;
+	};
+}

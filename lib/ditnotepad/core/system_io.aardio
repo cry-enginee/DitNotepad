@@ -1,0 +1,153 @@
+// lib/ditnotepad/core/system_io.aardio
+// 系统级 I/O 可靠性模块（Win x64 + Win x86 双架构）：
+// 1) 200MB–2GB 大文件 CreateFileMappingW + MapViewOfFile 4MB 分块内存映射读取（零超大连续临时内存峰值）
+// 2) SMB / UNC 网络路径异步超时探测（防止离线共享路径冻结 UI 主线程）
+// 3) UAC 提权保存命令构建与 ShellExecuteW("runas") 原子提权写入
+
+namespace ditnotepad.core;
+
+var _raw = ..raw;
+var _string = ..string;
+var _table = ..table;
+var _math = ..math;
+var _k32 = _raw.loadDll("kernel32.dll");
+var _s32 = _raw.loadDll("shell32.dll");
+
+var _apiCreateFileW     = _k32.api("CreateFileW", "addr(ustring name, INT access, INT share, pointer sa, INT disp, INT flags, addr tmpl)");
+var _apiGetFileSizeEx   = _k32.api("GetFileSizeEx", "bool(addr hFile, long& size)");
+var _apiCreateFileMapW  = _k32.api("CreateFileMappingW", "addr(addr hFile, pointer sa, INT prot, INT maxHi, INT maxLo, pointer name)");
+var _apiMapViewOfFile   = _k32.api("MapViewOfFile", "pointer(addr hMap, INT access, INT offHi, INT offLo, addr bytes)");
+var _apiUnmapViewOfFile = _k32.api("UnmapViewOfFile", "bool(pointer base)");
+var _apiCloseHandle     = _k32.api("CloseHandle", "bool(addr h)");
+var _apiGetLastError    = _k32.api("GetLastError", "INT()");
+var _apiShellExecW      = _s32.api("ShellExecuteW", "addr(addr hwnd, ustring op, ustring file, ustring params, ustring dir, int show)");
+
+var _INVALID_HANDLE = (_raw.sizeof("pointer") == 8) ? -1 : 0xFFFFFFFF;
+var _probeSeq = 0;
+
+// ============================================================
+// 1. 内存映射分块读取器（CreateFileMappingW + MapViewOfFile，4MB 视图滑动读取）
+// ============================================================
+readFileMmapChunks = function(filePath, chunkSize, onChunk) {
+	if(!filePath || !..io.exist(filePath)) return false, "not_found";
+	var hFile = _apiCreateFileW(filePath, 0x80000000/*GENERIC_READ*/, 1/*FILE_SHARE_READ*/ | 2/*FILE_SHARE_WRITE*/, null, 3/*OPEN_EXISTING*/, 0x08000000/*FILE_FLAG_SEQUENTIAL_SCAN*/, 0);
+	if(!hFile || hFile == _INVALID_HANDLE) return false, "open_failed:" ++ tostring(_apiGetLastError());
+
+	var okSz, fileSize = _apiGetFileSizeEx(hFile, 0);
+	if(!okSz || fileSize <= 0) {
+		_apiCloseHandle(hFile);
+		if(okSz && fileSize == 0) {
+			if(onChunk) onChunk("", 0, 0);
+			return true, 0;
+		}
+		return false, "size_failed";
+	}
+
+	var hMap = _apiCreateFileMapW(hFile, null, 0x02/*PAGE_READONLY*/, 0, 0, null);
+	if(!hMap) {
+		_apiCloseHandle(hFile);
+		return false, "map_failed:" ++ tostring(_apiGetLastError());
+	}
+
+	// MapViewOfFile 偏移必须按 64KB 分配粒度对齐，默认 4MB（64 * 64KB）
+	var gran = 65536;
+	var step = chunkSize ? (_math.max(gran, _math.floor(chunkSize / gran) * gran)) : (4 * 1024 * 1024);
+	var off = 0;
+	var chunks = {};
+	var errMsg = null;
+
+	while(off < fileSize) {
+		var toRead = _math.min(step, fileSize - off);
+		var offHi = _math.floor(off / 4294967296);
+		var offLo = off - offHi * 4294967296;
+		var viewPtr = _apiMapViewOfFile(hMap, 0x04/*FILE_MAP_READ*/, offHi, offLo, toRead);
+		if(!viewPtr) {
+			errMsg = "map_view_failed:" ++ tostring(_apiGetLastError());
+			break;
+		}
+		var sliceStr = _raw.tostring(viewPtr, 1, toRead);
+		_apiUnmapViewOfFile(viewPtr);
+		if(onChunk) {
+			if(onChunk(sliceStr, off, fileSize) === false) break;
+		} else {
+			_table.push(chunks, sliceStr);
+		}
+		off += toRead;
+	}
+
+	_apiCloseHandle(hMap);
+	_apiCloseHandle(hFile);
+	if(errMsg) return false, errMsg;
+	return true, fileSize, chunks;
+};
+
+// ============================================================
+// 2. SMB / UNC 网络路径异步超时探测（防止离线 \\server\share 冻结主线程）
+// ============================================================
+isUncPath = function(path) {
+	if(!path || #path < 3) return false;
+	return _string.startWith(path, '\\' ++ '\\') || _string.startWith(path, "//");
+};
+
+probePathWithTimeout = function(path, timeoutMs) {
+	if(!path || #path == 0) return false, "empty";
+	if(!isUncPath(path)) return (..io.exist(path) != null), "local";
+	timeoutMs = timeoutMs || 1500;
+
+	import thread;
+	_probeSeq += 1;
+	var key = "smb_probe_" ++ tostring(..time.tick()) ++ "_" ++ tostring(_probeSeq);
+	thread.set(key, null);
+	var h = thread.create(function(p, k) {
+		import thread;
+		var ex = (..io.exist(p) != null);
+		thread.set(k, ex ? "ok" : "missing");
+	}, path, key);
+	if(!h) return false, "thread_failed";
+
+	var waited = thread.waitOne(h, timeoutMs);
+	_apiCloseHandle(h);
+	var res = thread.get(key);
+	thread.set(key, null);
+	if(!waited || !res) return false, "smb_timeout";
+	return (res == "ok"), res;
+};
+
+// ============================================================
+// 3. UAC 提权保存封装（遇只读/受保护系统目录拒绝访问时经临时文件 + runas 提权落盘）
+// ============================================================
+buildElevatedSaveCommand = function(tmpFile, dstPath) {
+	var sanitize = function(p) {
+		p = p || "";
+		var out = {};
+		for(i = 1; #p; 1) {
+			var b = p[i];
+			if(b == 34/*"*/) continue;
+			elseif(b == 37/*%*/) _table.push(out, "%%");
+			else _table.push(out, _string.slice(p, i, i));
+		}
+		return _string.join(out, "");
+	};
+	var safeTmp = sanitize(tmpFile);
+	var safeDst = sanitize(dstPath);
+	return '/c copy /Y "' ++ safeTmp ++ '" "' ++ safeDst ++ '" && del /F /Q "' ++ safeTmp ++ '"';
+};
+
+saveFileElevated = function(hwnd, dstPath, content, dryRun) {
+	if(!dstPath || #dstPath == 0) return false, "invalid_path";
+	var tmpDir = ..io.fullpath("config/tmp_uac");
+	..io.createDir(tmpDir);
+	var tmpFile = ..io.joinpath(tmpDir, "uac_" ++ tostring(..time.tick()) ++ ".tmp");
+	if(!..string.save(tmpFile, content || "")) return false, "stage_write_failed";
+	var params = buildElevatedSaveCommand(tmpFile, dstPath);
+	if(dryRun) {
+		..io.remove(tmpFile);
+		return true, params;
+	}
+	var ret = _apiShellExecW(hwnd || 0, "runas", "cmd.exe", params, "", 0/*SW_HIDE*/);
+	if(!ret || ret <= 32) {
+		..io.remove(tmpFile);
+		return false, "uac_cancelled_or_failed";
+	}
+	return true, "uac_dispatched";
+};

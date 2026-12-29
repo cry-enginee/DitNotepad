@@ -1,0 +1,82 @@
+// lib/ditnotepad/d2d/com_vtable.aardio
+// 双架构（Win64 / Win32 x86）COM vtable 调用与颜色/ABI 安全封装
+
+namespace ditnotepad.d2d.com_vtable;
+
+var _raw = ..raw;
+var _string = ..string;
+var _tonumber = ..tonumber;
+var _topointer = ..topointer;
+var _ptrSize = _raw.sizeof("pointer");
+var _is64 = (_ptrSize == 8);
+var _modStd = _raw.module("stdcall");
+
+is64 = _is64;
+ptrSize = _ptrSize;
+
+bindSlot = function(objPtr, slotIndex, proto) {
+	if(!objPtr) return null;
+	var vt = _raw.convert(objPtr, { pointer vt }).vt;
+	if(!vt) return null;
+	var fnPtr = _raw.convert(_topointer(_tonumber(vt) + slotIndex * _ptrSize), { pointer fn }).fn;
+	if(!fnPtr) return null;
+	return _modStd.api(fnPtr, proto, "stdcall", objPtr);
+};
+
+release = function(objPtr) {
+	if(!objPtr) return 0;
+	var fnRel = bindSlot(objPtr, 2, "INT()");
+	if(fnRel) return fnRel();
+	return 0;
+};
+
+var _ptBuf = _raw.buffer(8);
+packPoint2F = function(x, y) {
+	_raw.copy(_ptBuf, { float x = x : 0.0; float y = y : 0.0 }, 8);
+	return _raw.convert(_ptBuf, { LONG64 v }).v;
+};
+
+var _rangeBuf = _raw.buffer(8);
+packTextRange = function(startPos, length) {
+	_raw.copy(_rangeBuf, { INT s = startPos : 0; INT l = length : 0 }, 8);
+	return _raw.convert(_rangeBuf, { LONG64 v }).v;
+};
+
+utf16Len = function(s) {
+	if(!s || #s == 0) return 0;
+	var u16 = _string.toUtf16(s);
+	return #u16 / 2;
+};
+
+argbToColorF = function(argb) {
+	var n = _tonumber(argb);
+	var v = (n !== null) ? n : 0xFF000000;
+	var a = ((v >> 24) & 0xFF) / 255.0;
+	var r = ((v >> 16) & 0xFF) / 255.0;
+	var g = ((v >> 8) & 0xFF) / 255.0;
+	var b = (v & 0xFF) / 255.0;
+	return { float r = r; float g = g; float b = b; float a = a };
+};
+
+hex = function(s, fallback) {
+	var fb = (fallback !== null) ? fallback : 0xFFFFFFFF;
+	if(s === null || s === "") return fb;
+	if(..type(s) == "number") return s;
+	var h = _string.replace(_string.trim(tostring(s)), "^#", "");
+	if(#h == 6) h = "FF" ++ h;
+	var n = _tonumber(h, 16);
+	return (n !== null) ? n : fb;
+};
+
+withAlpha = function(argb, alpha01) {
+	var n = _tonumber(argb);
+	var v = (n !== null) ? n : 0;
+	var a = ..math.floor(..math.max(0, ..math.min(1, alpha01)) * 255 + 0.5);
+	return ((a & 0xFF) << 24) | (v & 0x00FFFFFF);
+};
+
+// Notepad++ XML 颜色通常是 6 位十六进制 RRGGBB
+nppHex = function(s, fallback) {
+	if(!s || #s == 0) return fallback !== null ? fallback : 0xFFFFFFFF;
+	return hex(s, fallback);
+};

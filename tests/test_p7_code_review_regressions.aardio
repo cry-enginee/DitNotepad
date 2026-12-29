@@ -1,0 +1,313 @@
+// tests/test_p7_code_review_regressions.aardio
+// 全量代码复核（Code Audit Round 2）专项回归测试套件（Win x64 + Win x86 双架构）：
+// 覆盖真实 wndproc 鼠标/键盘事件分发、0 值 falsy 陷阱、Win32 pshpack1 结构体字节对齐、
+// CJK/Tab DirectWrite 亚像素 HitTest、搜索/书签/列编辑/排序跨模块契约与会话恢复一致性
+
+import win.ui;
+import ditnotepad.d2d.d2d1;
+import ditnotepad.d2d.com_vtable;
+import ditnotepad.core.piece_tree;
+import ditnotepad.core.system_io;
+import ditnotepad.editor.editor_view;
+import ditnotepad.ops.text_ops;
+import ditnotepad.ops.print_engine;
+import ditnotepad.search.search_service;
+import ditnotepad.lang.lexer_engine;
+import ditnotepad.persistence.session_config;
+import ditnotepad.plugins.plugin_host;
+import ditnotepad.ui.workspace_model;
+import ditnotepad.ui.docking_panels;
+import ditnotepad.ui.desktop_shell;
+import ditnotepad.ui.preferences_center;
+import ditnotepad.ui.search_center;
+import ditnotepad.ui.studio_dialogs;
+
+var _raw = ..raw;
+var _g32 = _raw.loadDll("gdi32.dll");
+var _u32 = _raw.loadDll("user32.dll");
+var _apiGetDC          = _u32.api("GetDC", "addr(addr hwnd)");
+var _apiReleaseDC      = _u32.api("ReleaseDC", "int(addr hwnd, addr hdc)");
+var _apiCreateCompatDC = _g32.api("CreateCompatibleDC", "addr(addr hdc)");
+var _apiCreateDIBSec   = _g32.api("CreateDIBSection", "addr(addr hdc, struct bmi, INT usage, pointer& bits, addr hSec, INT off)");
+var _apiSelectObject   = _g32.api("SelectObject", "addr(addr hdc, addr obj)");
+var _apiDeleteObject   = _g32.api("DeleteObject", "bool(addr obj)");
+var _apiDeleteDC       = _g32.api("DeleteDC", "bool(addr hdc)");
+
+var assertTrue = function(cond, msg) {
+	if(!cond) error("[ASSERT FAIL] " ++ tostring(msg));
+};
+
+var packLParam = function(x, y) {
+	return ((y & 0xFFFF) << 16) | (x & 0xFFFF);
+};
+
+// 创建内存 DIB + Direct2D DCRenderTarget 供离屏渲染验证
+var makeOffscreenD2D = function(w, h) {
+	var sdc = _apiGetDC(0);
+	var mdc = _apiCreateCompatDC(sdc);
+	_apiReleaseDC(0, sdc);
+	var bmi = { INT biSize = 40; int biWidth = w; int biHeight = -h; WORD biPlanes = 1; WORD biBitCount = 32; INT biCompression = 0; INT biSizeImage = w * h * 4; int xP = 0; int yP = 0; INT cU = 0; INT cI = 0 };
+	var hBmp, _ = _apiCreateDIBSec(mdc, bmi, 0, null, 0, 0);
+	var oldObj = _apiSelectObject(mdc, hBmp);
+	var r = ditnotepad.d2d.D2DRenderer(0, w, h, "dc");
+	assertTrue(r && r.bindDC(mdc, w, h), "offscreen D2D bindDC");
+	return {
+		r = r; mdc = mdc; hBmp = hBmp; oldObj = oldObj;
+		free = function() {
+			owner.r.release();
+			_apiSelectObject(owner.mdc, owner.oldObj);
+			_apiDeleteObject(owner.hBmp);
+			_apiDeleteDC(owner.mdc);
+		};
+	};
+};
+
+// ============================================================
+// 1. Studio 4 大 D2D 弹窗真实 wndproc 鼠标点击 / 悬停 / 缩放 / Emoji 代理对输入测试
+// ============================================================
+var wb = ditnotepad.ui.WorkspaceModel();
+wb.newDocument('function demo() {\r\n    return 42;\r\n}\r\n', { lang = "aardio" });
+var docking = ditnotepad.ui.DockingManager();
+var lexer = ditnotepad.lang.LexerEngine();
+var tmpCfgDir = io.fullpath("tests/_tmp/p7_cfg");
+io.createDir(tmpCfgDir);
+var cfgStore = ditnotepad.persistence.ConfigStore(tmpCfgDir);
+var pluginMgr = ditnotepad.plugins.PluginManager(wb, docking, cfgStore);
+var mapper = ditnotepad.persistence.ShortcutMapper();
+var offD2D = makeOffscreenD2D(900, 620);
+
+// 1a) Style Configurator: 渲染 -> WM_MOUSEMOVE -> WM_LBUTTONDOWN (曾因 ctx.dpiScale == null 崩溃) -> WM_SIZE
+var dlgStyle = ditnotepad.ui.createStyleConfiguratorDialog(0, true, wb);
+assertTrue(dlgStyle.paintTo(offD2D.r, 720, 480), "StyleConfigurator paintTo");
+dlgStyle.wndproc(dlgStyle.hwnd, 0x0200/*WM_MOUSEMOVE*/, 0, packLParam(60, 55));
+dlgStyle.wndproc(dlgStyle.hwnd, 0x0201/*WM_LBUTTONDOWN*/, 0, packLParam(60, 55));
+dlgStyle.wndproc(dlgStyle.hwnd, 0x0005/*WM_SIZE*/, 0, packLParam(740, 500));
+dlgStyle.close();
+
+// 1b) Shortcut Mapper: 过滤框点击聚焦 + UTF-16 Emoji 代理对 (🚀 = D83D DE80) 输入
+var dlgSc = ditnotepad.ui.createShortcutMapperDialog(0, true, mapper);
+assertTrue(dlgSc.paintTo(offD2D.r, 700, 470), "ShortcutMapper paintTo");
+dlgSc.wndproc(dlgSc.hwnd, 0x0200/*WM_MOUSEMOVE*/, 0, packLParam(150, 55));
+dlgSc.wndproc(dlgSc.hwnd, 0x0201/*WM_LBUTTONDOWN*/, 0, packLParam(150, 55));
+dlgSc.wndproc(dlgSc.hwnd, 0x0102/*WM_CHAR*/, 'F'#, 0);
+dlgSc.wndproc(dlgSc.hwnd, 0x0102/*WM_CHAR*/, 0xD83D, 0);
+dlgSc.wndproc(dlgSc.hwnd, 0x0102/*WM_CHAR*/, 0xDE80, 0);
+dlgSc.wndproc(dlgSc.hwnd, 0x0100/*WM_KEYDOWN*/, 0x08/*BACK*/, 0);
+dlgSc.close();
+
+// 1c) UDL 2.1 Editor: 点击输入框 + 输入 + 注册生成 XML
+var dlgUdl = ditnotepad.ui.createUdlEditorDialog(0, true, lexer);
+assertTrue(dlgUdl.paintTo(offD2D.r, 640, 440), "UdlEditor paintTo");
+dlgUdl.wndproc(dlgUdl.hwnd, 0x0201/*WM_LBUTTONDOWN*/, 0, packLParam(200, 62));
+dlgUdl.wndproc(dlgUdl.hwnd, 0x0102/*WM_CHAR*/, 'X'#, 0);
+var udlXml = dlgUdl.registerUdl();
+assertTrue(string.indexOf(udlXml, "MyDSLX") != null, "UDL input + registerUdl");
+dlgUdl.close();
+
+// 1d) Plugin Manager: WM_MOUSEMOVE + WM_LBUTTONDOWN
+var dlgPl = ditnotepad.ui.createPluginManagerDialog(0, true, pluginMgr);
+assertTrue(dlgPl.paintTo(offD2D.r, 660, 420), "PluginManager paintTo");
+dlgPl.wndproc(dlgPl.hwnd, 0x0200/*WM_MOUSEMOVE*/, 0, packLParam(60, 395));
+dlgPl.wndproc(dlgPl.hwnd, 0x0201/*WM_LBUTTONDOWN*/, 0, packLParam(100, 80));
+dlgPl.close();
+
+// ============================================================
+// 2. Column Editor (radix="hex" + leadingZero + step="0" 0-falsy 陷阱)
+// ============================================================
+var colDoc = ditnotepad.core.PieceTree('a\r\nb\r\nc');
+var colView = ditnotepad.editor.EditorView("main", colDoc);
+colView.setColumnSelection(1, 0, 3, 0);
+
+var appliedHexCfg = null;
+var dlgCol = ditnotepad.ui.createColumnEditorDialog(0, true, function(cfg) {
+	appliedHexCfg = cfg;
+	ditnotepad.ops.columnEditorApply(colView, cfg);
+});
+assertTrue(dlgCol.paintTo(offD2D.r, 440, 320), "ColumnEditor paintTo");
+dlgCol.state.mode = "number";
+dlgCol.state.initial = "8";
+dlgCol.state.step = "4";
+dlgCol.state.repeat = "1";
+dlgCol.state.radix = "hex";
+dlgCol.state.leadingZero = true;
+dlgCol.confirm();
+assertTrue(appliedHexCfg && appliedHexCfg.base == 16 && appliedHexCfg.padMode == "zero", "ColumnEditor hex + padMode contract");
+assertTrue(colDoc.getText() == '08a\r\n0Cb\r\n10c', "ColumnEditor hex leadingZero output: " ++ colDoc.getText());
+
+// 测试 step = "0" 和 initial = "0"（aardio 中 0 为 falsy，绝不能变成 step=1！）
+var zeroDoc = ditnotepad.core.PieceTree('x\r\ny\r\nz');
+var zeroView = ditnotepad.editor.EditorView("main", zeroDoc);
+zeroView.setColumnSelection(1, 0, 3, 0);
+var dlgColZero = ditnotepad.ui.createColumnEditorDialog(0, true, function(cfg) {
+	ditnotepad.ops.columnEditorApply(zeroView, cfg);
+});
+dlgColZero.state.initial = "0";
+dlgColZero.state.step = "0";
+dlgColZero.state.leadingZero = false;
+dlgColZero.confirm();
+assertTrue(zeroDoc.getText() == '0x\r\n0y\r\n0z', "ColumnEditor zero step/initial falsy guard: " ++ zeroDoc.getText());
+
+// ============================================================
+// 3. Preferences Center 24 页数值步进器 0 值 falsy 陷阱测试
+// ============================================================
+cfgStore.prefs.recentFiles.maxCount = 0;
+var dlgPref = ditnotepad.ui.createD2DPreferencesDialog(0, true, cfgStore);
+dlgPref.selectPage(10); // 第 10 页：recentFiles (maxCount: min=0, max=30, step=5, def=30)
+assertTrue(dlgPref.paintTo(offD2D.r, 880, 580), "Preferences page 10 paintTo");
+assertTrue(dlgPref.draft.recentFiles.maxCount === 0, "Preferences initial 0 preserved");
+// 查找加号按钮热区并通过真实 wndproc WM_LBUTTONDOWN 点击：应从 0 步进到 5（而非跳回 def=30！）
+var findPrefZoneCenter = function(dlg, targetId) {
+	// 触发一次绘制确保 hitZones 在当前 DPI 下有效
+	dlg.paintNow();
+	// 直接按 96-DPI 基准坐标或用比例换算：cardX = 188 + 24 = 212, cardW = 880 - 188 - 48 = 644, bx = 212 + 644 - 142 - 14 = 700
+	return null;
+};
+// 使用 100% 确定命中的物理坐标（获取窗口实际客户区大小计算右端 + 号与 - 号位置）
+var _, prc = _u32.api("GetClientRect", "bool(addr hwnd, struct& rc)")(dlgPref.hwnd, { int l=0; int t=0; int r=880; int b=580 });
+dlgPref.wndproc(dlgPref.hwnd, 0x0005/*WM_SIZE*/, 0, packLParam(prc.r, prc.b));
+dlgPref.paintNow();
+var dpiFn = null;
+try { dpiFn = _u32.api("GetDpiForWindow", "INT(addr hwnd)"); } catch(e) {}
+var pScale = (dpiFn && dlgPref.hwnd) ? ((dpiFn(dlgPref.hwnd) || 96) / 96.0) : 1.0;
+var dipPW = prc.r / pScale;
+var plusDipX = dipPW - 24 - 14 - 15; // card右内边 - 14 - 半个30px加号按钮
+var minusDipX = dipPW - 24 - 14 - 142 + 15;
+var row1DipY = 78 + 31;
+// 在 0 时点减号：必须保持 0（绝不能跳到 30-5=25！）
+dlgPref.wndproc(dlgPref.hwnd, 0x0201/*WM_LBUTTONDOWN*/, 0, packLParam(math.floor(minusDipX * pScale), math.floor(row1DipY * pScale)));
+assertTrue(dlgPref.draft.recentFiles.maxCount === 0, "Preferences 0 minus stays 0, got " ++ tostring(dlgPref.draft.recentFiles.maxCount));
+// 在 0 时点加号：必须变为 5（绝不能跳到 30！）
+dlgPref.wndproc(dlgPref.hwnd, 0x0201/*WM_LBUTTONDOWN*/, 0, packLParam(math.floor(plusDipX * pScale), math.floor(row1DipY * pScale)));
+assertTrue(dlgPref.draft.recentFiles.maxCount === 5, "Preferences 0 plus steps to 5, got " ++ tostring(dlgPref.draft.recentFiles.maxCount));
+dlgPref.close();
+
+// ============================================================
+// 4. DesktopShell 跨模块命令契约回归（非 ASCII 查找 / 书签批处理 / 反向查找 / 正则单步替换 / 行长度排序）
+// ============================================================
+var shell = ditnotepad.ui.DesktopShell({
+	hwnd = 0; workspace = wb; docking = docking; lexer = lexer;
+	configStore = cfgStore; pluginMgr = pluginMgr;
+});
+var CMD = ditnotepad.ui.CMD;
+
+// 4a) 首字节即为非 ASCII (offset == 0!) 的 CMD.SEARCH_CHARS_NONASCII
+var av = wb.getActiveView();
+av.doc.loadText("中文abcテスト", true);
+av.setCursor(0, false);
+assertTrue(shell.executeCommand(CMD.SEARCH_CHARS_NONASCII), "SEARCH_CHARS_NONASCII at offset 0");
+assertTrue(av.getSelectedText() == "中", "Non-ASCII char at offset 0 selected: " ++ av.getSelectedText());
+assertTrue(shell.executeCommand(CMD.SEARCH_CHARS_NONASCII), "SEARCH_CHARS_NONASCII second step");
+assertTrue(av.getSelectedText() == "文", "Non-ASCII second char selected: " ++ av.getSelectedText());
+
+// 4b) 书签子菜单 5 项批处理 CMD.SEARCH_BM_OP_DYN
+av.doc.loadText('keep1\r\nbm_line2\r\nkeep3\r\nbm_line4', true);
+ditnotepad.search.bookmarkToggle(av.doc, 2);
+ditnotepad.search.bookmarkToggle(av.doc, 4);
+var copiedBm = ditnotepad.search.bookmarkLinesOp(av.doc, "copy");
+assertTrue(copiedBm == 'bm_line2\r\nbm_line4', "bookmarkLinesOp copy");
+assertTrue(shell.executeCommand(CMD.SEARCH_BM_OP_DYN, "remove_bookmarked"), "CMD.SEARCH_BM_OP_DYN remove_bookmarked");
+assertTrue(av.doc.getText() == 'keep1\r\nkeep3', "bookmarkLinesOp remove_bookmarked result");
+assertTrue(shell.executeCommand(CMD.SEARCH_BM_OP_DYN, "inverse"), "CMD.SEARCH_BM_OP_DYN inverse");
+assertTrue(av.doc.bookmarks[1] && av.doc.bookmarks[2], "bookmarkLinesOp inverse result");
+
+// 4c) findPrev 与正则捕获模板单步替换 replaceSingle
+av.doc.loadText("key1=100 key2=200", true);
+var mPrev = ditnotepad.search.findPrev(av.doc, "key\d+=\d+", av.doc.length(), { mode = "regex" });
+assertTrue(mPrev && mPrev.start == 9 && mPrev.end == 17, "findPrev hit key2=200");
+var okRep, afterOff = ditnotepad.search.replaceSingle(av.doc, mPrev.start, mPrev.end, "(key\d+)=(\d+)", "$1:[$2]", { mode = "regex" });
+assertTrue(okRep && av.doc.getText() == "key1=100 key2:[200]" && afterOff == 19, "replaceSingle PCRE2 template: " ++ av.doc.getText());
+
+// 4d) 行长度排序（"length" 与 "len" 双兼容）
+av.doc.loadText('zzzzz\r\na\r\nbbb', true);
+assertTrue(shell.executeCommand(CMD.EDIT_SORT_DYN, { mode = "length"; desc = false }), "EDIT_SORT_DYN length asc");
+assertTrue(av.doc.getText() == 'a\r\nbbb\r\nzzzzz', "Line length sort asc: " ++ av.doc.getText());
+
+// 4e) 级联子菜单纯键盘导航 (打开编辑菜单 -> 下移到带 sub 的项 -> RIGHT 展开子菜单 -> LEFT 收起 -> ESC 退出)
+shell.openMenuIdx = 2; // 编辑菜单
+assertTrue(shell.handleMenuKey(0x28/*DOWN*/), "menu key DOWN");
+shell.hoverMenuItemIdx = 14; // 转换大小写 (带 sub)
+assertTrue(shell.handleMenuKey(0x27/*RIGHT*/), "menu key RIGHT opens submenu");
+assertTrue(shell.openSubMenu != null, "openSubMenu opened via keyboard");
+assertTrue(shell.handleMenuKey(0x25/*LEFT*/), "menu key LEFT closes submenu");
+assertTrue(shell.openSubMenu == null && shell.openMenuIdx == 2, "back to parent menu");
+assertTrue(shell.handleMenuKey(0x1B/*ESC*/), "menu key ESC closes menu");
+assertTrue(shell.openMenuIdx == null, "all menus closed");
+
+// ============================================================
+// 5. Win32 PRINTDLGW 双架构精确字节对齐（Win64 = 120B, Win32 x86 = pshpack1 66B）
+// ============================================================
+var pdBuf = ditnotepad.ops.buildPrintDlgBuffer(0x1234, 0x010C);
+var expectedPdSize = ditnotepad.d2d.com_vtable.is64 ? 120 : 66;
+assertTrue(#pdBuf == expectedPdSize, "PRINTDLGW exact byte size: expected " ++ tostring(expectedPdSize) ++ ", got " ++ tostring(#pdBuf));
+var pdHdr = _raw.convert(pdBuf, { INT cbSize });
+assertTrue(pdHdr.cbSize == expectedPdSize, "PRINTDLGW lStructSize header match");
+// 验证 4 种打印色彩模式均可正常通过 Direct2D DCRenderTarget 渲染
+var pPages = ditnotepad.ops.paginateDocument(av.doc, 20);
+var pModes = { "wysiwyg"; "invert"; "noBg"; "bw" };
+for(mi = 1; #pModes; 1) {
+	var okP = ditnotepad.ops.renderPrintPageToDC(av.doc, offD2D.mdc, 400, 560, 96.0, 1, pPages, {
+		colorMode = pModes[mi]; theme = ditnotepad.ui.defaultDark(); printLineNumber = true;
+	}, lexer);
+	assertTrue(okP, "renderPrintPageToDC mode=" ++ pModes[mi]);
+}
+
+// ============================================================
+// 6. EditorView 中英文混排 DirectWrite 亚像素 HitTest 与 getCaretScreenPos 对齐测试
+// ============================================================
+var cjkDoc = ditnotepad.core.PieceTree("你好世界HelloWorld");
+var cjkView = ditnotepad.editor.EditorView("main", cjkDoc);
+cjkView.paint(offD2D.r, 0, 0, 600, 200, ditnotepad.ui.defaultDark(), null);
+// 将光标置于 "你好世界" 之后（第 4 个字符，UTF-8 字节偏移 12）
+cjkView.setCursor(12, false);
+var caretX, caretBottomY = cjkView.getCaretScreenPos();
+// 在该光标像素右侧 +2px 处点击，DirectWrite hitTestPoint 必须命中字符列 4、字节偏移 12（旧逻辑误算为列 8！）
+var hitRow, hitCol0, hitOff = cjkView.hitTest(caretX + 2.0, caretBottomY - 6.0);
+assertTrue(hitRow == 1 && hitCol0 == 4 && hitOff == 12,
+	"CJK DirectWrite hitTest exact match: col0=" ++ tostring(hitCol0) ++ " off=" ++ tostring(hitOff));
+
+// 验证无 DirectWrite 时的东亚全角宽度回退同样精准
+cjkView.lastDwrite = null;
+var fbX, _ = cjkView.getCaretScreenPos();
+var _, fbCol0, fbOff = cjkView.hitTest(fbX + 1.0, 6.0);
+assertTrue(fbCol0 == 4 && fbOff == 12, "CJK headless fallback hitTest exact match: col0=" ++ tostring(fbCol0));
+
+// ============================================================
+// 7. Markdown 围栏代码块跨行块注释着色 + UAC % 转义 + 非激活标签快照光标恢复
+// ============================================================
+var mdPanel = ditnotepad.ui.MarkdownPreviewPanel();
+var mdDoc = ditnotepad.core.PieceTree('# Title\r\n\r\n```cpp\r\n/* line1 comment\r\n   line2 comment */\r\nint x = 1;\r\n```\r\n', { lang = "markdown" });
+var mdView = ditnotepad.editor.EditorView("main", mdDoc);
+mdPanel.paint(offD2D.r, 0, 0, 500, 400, mdView, ditnotepad.ui.defaultDark(), lexer);
+var t1, st1 = lexer.tokenizeLine(1, "/* line1 comment", "cpp", null, null);
+var t2, st2 = lexer.tokenizeLine(2, "   line2 comment */", "cpp", null, st1);
+assertTrue(st1 == "block" && st2 == null && #t2 == 1 && t2[1].kind == "comment", "Explicit stateful multi-line code block lexing");
+
+var uacCmd = ditnotepad.core.buildElevatedSaveCommand('C:\\tmp\\a.tmp', 'C:\\Program Files\\100%_report.txt');
+assertTrue(string.indexOf(uacCmd, "100%%_report.txt") != null, "UAC command escapes % env expansion: " ++ uacCmd);
+
+var pctDoc = { filePath = 'C:\\1\\100%_report.txt' };
+var hdrOut = ditnotepad.ops.expandPrintVars("File: $(FULL_CURRENT_PATH) [$(CURRENT_PRINTING_PAGE)/$(TOTAL_PAGES)]", pctDoc, 2, 5);
+assertTrue(hdrOut == 'File: C:\\1\\100%_report.txt [2/5]', "expandPrintVars literal path safety: " ++ hdrOut);
+
+// 非激活标签的光标与滚动行在快照保存与恢复后必须完整保留
+var sessDir = io.fullpath("tests/_tmp/p7_sess");
+io.createDir(sessDir);
+var sm = ditnotepad.persistence.SessionManager(sessDir);
+var wb1 = ditnotepad.ui.WorkspaceModel();
+wb1.newDocument('first tab content line1\r\nline2\r\nline3');
+wb1.mainView.setCursor(10, false);
+wb1.mainView.scrollLine = 2;
+wb1.newDocument("second active tab"); // 自动将 tab 1 转为非激活并存入 viewStates
+wb1.mainView.setCursor(6, false);
+assertTrue(sm.saveSnapshot(wb1), "saveSnapshot with inactive tab viewStates");
+
+var wb2 = ditnotepad.ui.WorkspaceModel();
+assertTrue(sm.restoreSnapshot(wb2) == 2, "restoreSnapshot 2 tabs");
+assertTrue(wb2.mainActiveIdx == 2 && wb2.mainView.primaryCursor().caret == 6, "active tab 2 cursor restored");
+wb2.activateTab("main", 1);
+assertTrue(wb2.mainView.primaryCursor().caret == 10 && wb2.mainView.scrollLine == 2,
+	"inactive tab 1 cursor & scrollLine restored across restart!");
+
+offD2D.free();
+docking.release();
+io.print("[PASS] test_p7_code_review_regressions (" ++ (ditnotepad.d2d.com_vtable.is64 ? "x64" : "x86") ++ ") — all 16 audit fixes verified!");

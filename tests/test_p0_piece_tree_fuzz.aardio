@@ -1,0 +1,120 @@
+// tests/test_p0_piece_tree_fuzz.aardio
+// P0 PieceTree 10,000 步随机模糊测试 + 事务 Undo/Redo + 变更历史 + 50MB 大文本压测
+
+import ditnotepad.core.piece_tree;
+
+var assert = function(cond, msg) {
+	if(!cond) error("ASSERT FAILED: " ++ tostring(msg), 2);
+};
+
+// 确定性伪随机数（LCG）便于复现
+var seed = 20261228;
+var nextRand = function(maxVal) {
+	seed = (seed * 1103515245 + 12345) & 0x7FFFFFFF;
+	return (seed % maxVal);
+};
+
+var chunks = { "abc"; 'def\n'; "中文测试"; '\r\nline\r\n'; "12345"; " "; '\t'; 'XYZ\r'; "🚀" };
+
+// 1. 10,000 步随机编辑 + Undo/Redo 与参考字符串逐字节比对
+var ref = 'Hello World\r\nSecond Line\r\n第三行内容';
+var pt = ditnotepad.core.PieceTree(ref);
+var refUndo = {};
+var refRedo = {};
+
+var refInsert = function(s, off, ins) {
+	if(off <= 0) return ins ++ s;
+	if(off >= #s) return s ++ ins;
+	return string.slice(s, 1, off) ++ ins ++ string.slice(s, off + 1);
+};
+var refDelete = function(s, off, dlen) {
+	if(dlen <= 0 || off >= #s) return s;
+	var e = math.min(#s, off + dlen);
+	var left = (off > 0) ? string.slice(s, 1, off) : "";
+	var right = (e < #s) ? string.slice(s, e + 1) : "";
+	return left ++ right;
+};
+
+var steps = 10000;
+for(step = 1; steps; 1) {
+	var action = nextRand(10);
+	if(action < 5) {
+		// Insert
+		var off = (#ref > 0) ? nextRand(#ref + 1) : 0;
+		var txt = chunks[nextRand(#chunks) + 1];
+		table.push(refUndo, ref);
+		if(#refUndo > 2000) table.remove(refUndo, 1);
+		refRedo = {};
+		ref = refInsert(ref, off, txt);
+		pt.insert(off, txt);
+	} elseif(action < 8 && #ref > 0) {
+		// Delete
+		var off = nextRand(#ref);
+		var dlen = nextRand(math.min(12, #ref - off)) + 1;
+		table.push(refUndo, ref);
+		if(#refUndo > 2000) table.remove(refUndo, 1);
+		refRedo = {};
+		ref = refDelete(ref, off, dlen);
+		pt.deleteRange(off, dlen);
+	} elseif(action == 8 && #refUndo > 0) {
+		// Undo
+		table.push(refRedo, ref);
+		ref = table.pop(refUndo);
+		assert(pt.undo(), "undo at step " ++ tostring(step));
+	} elseif(action == 9 && #refRedo > 0) {
+		// Redo
+		table.push(refUndo, ref);
+		ref = table.pop(refRedo);
+		assert(pt.redo(), "redo at step " ++ tostring(step));
+	}
+
+	if(step % 250 == 0 || step == steps) {
+		assert(pt.length() == #ref, "length mismatch at step " ++ tostring(step));
+		assert(pt.getText() == ref, "content mismatch at step " ++ tostring(step));
+	}
+}
+
+// 2. 事务 Undo/Redo 与变更历史验证
+var doc = ditnotepad.core.PieceTree('line1\r\nline2\r\nline3\r\n');
+doc.beginTransaction();
+doc.replaceRange(0, 5, "LINE_ONE");
+doc.insert(doc.length(), 'line4\r\n');
+doc.endTransaction();
+assert(doc.getText() == 'LINE_ONE\r\nline2\r\nline3\r\nline4\r\n', "tx replace+insert");
+assert(doc.changeHistory[1] == 1, "changeHistory unsaved line 1");
+doc.markSaved();
+assert(doc.changeHistory[1] == 2 && !doc.dirty, "changeHistory saved line 1");
+assert(doc.findNextChangeLine(0, false) == 1, "findNextChangeLine");
+assert(doc.undo(), "tx single undo");
+assert(doc.getText() == 'line1\r\nline2\r\nline3\r\n', "tx undo restored");
+assert(doc.redo(), "tx single redo");
+assert(doc.getText() == 'LINE_ONE\r\nline2\r\nline3\r\nline4\r\n', "tx redo restored");
+
+// 3. 多视图订阅监听测试
+var events = 0;
+doc.addListener(function(d, ev) { events += 1; });
+doc.insert(0, '// header\r\n');
+assert(events >= 1, "multi-view listener notified");
+
+// 4. 50MB 大文本加载、行统计与中间插入速度验证
+var lineUnit = '2026-12-28 23:20:00 [INFO] DitNotepad PieceTree 50MB benchmark log line payload 0123456789ABCDEF\r\n'; // 98 bytes
+var block1MB = string.repeat(10700, lineUnit); // ~1.05 MB
+var blocks = {};
+for(i = 1; 52; 1) table.push(blocks, block1MB);
+var bigText = string.join(blocks); // ~50.3 MB
+assert(#bigText > 50 * 1024 * 1024, "bigText > 50MB");
+
+var t0 = time.tick();
+var bigDoc = ditnotepad.core.PieceTree(bigText);
+var lc = bigDoc.lineCount();
+bigDoc.insert(math.floor(#bigText / 2), 'INSERTED_IN_MIDDLE\r\n');
+var lc2 = bigDoc.lineCount();
+var midSlice = bigDoc.slice(math.floor(#bigText / 2), math.floor(#bigText / 2) + 18);
+var elapsed = time.tick() - t0;
+
+assert(lc > 500000, "50MB lineCount > 500k: " ++ tostring(lc));
+assert(lc2 == lc + 1, "50MB lineCount incremented");
+assert(midSlice == "INSERTED_IN_MIDDLE", "50MB mid insert exact match");
+assert(elapsed < 5000, "50MB load+index+edit elapsed too slow: " ++ tostring(elapsed) ++ "ms");
+
+io.print("[PASS] test_p0_piece_tree_fuzz: 10000 fuzz steps + tx undo + 50MB (" ++ tostring(lc) ++ " lines, " ++ tostring(elapsed) ++ "ms) OK");

@@ -1,0 +1,55 @@
+// tests/test_p0_encoding_eol.aardio
+// P0 全量 46+ 代码页、编码探测与 EOL 转换往返测试
+
+import ditnotepad.core.encoding;
+
+var enc = ditnotepad.core.encoding;
+var assert = function(cond, msg) {
+	if(!cond) error("ASSERT FAILED: " ++ tostring(msg), 2);
+};
+
+// 1. 校验 16 地区 46+ 代码页目录完整性
+var allCps = enc.allCodepages();
+assert(#enc.CODEPAGE_GROUPS == 16, "16 regional groups");
+assert(#allCps >= 46, "at least 46 codepages, got " ++ tostring(#allCps));
+
+// 2. UTF-8 / UTF-8-BOM / UTF-16 LE / UTF-16 BE 编解码往返与探测
+var sample = 'Hello DitNotepad!\r\n中文测试 こんにちは 한국어\r\n';
+var modes = { "utf8"; "utf8_bom"; "utf16_le"; "utf16_be" };
+for(i = 1; #modes; 1) {
+	var m = modes[i];
+	var raw = enc.encode(sample, m);
+	var det = enc.detectEncoding(raw);
+	assert(det == m, "detect " ++ m ++ " got " ++ tostring(det));
+	var dec = enc.decode(raw, det);
+	assert(dec == sample, "roundtrip " ++ m);
+}
+
+// 3. GBK / GB18030 / Big5 / Shift-JIS / CP1252 编解码往返
+var cnText = "你好，世界！这是简体中文编码测试。";
+var gbkRaw = enc.encode(cnText, "gb2312");
+assert(enc.detectEncoding(gbkRaw) == "gb2312", "detect GBK");
+assert(enc.decode(gbkRaw, "gb2312") == cnText, "roundtrip GBK");
+assert(enc.decode(enc.encode(cnText, "gb18030"), "gb18030") == cnText, "roundtrip GB18030");
+
+var twText = "繁體中文測試與數據";
+var big5Raw = enc.encode(twText, "big5");
+assert(enc.decode(big5Raw, "big5") == twText, "roundtrip Big5");
+
+var jpText = "日本語テキスト処理";
+var sjisRaw = enc.encode(jpText, "shift_jis");
+assert(enc.decode(sjisRaw, "shift_jis") == jpText, "roundtrip Shift-JIS");
+
+var westText = "Café résumé naïve €";
+var w1252Raw = enc.encode(westText, "cp1252");
+assert(enc.decode(w1252Raw, "cp1252") == westText, "roundtrip CP1252");
+
+// 4. EOL 探测与转换
+assert(enc.detectEol('a\r\nb\r\n') == '\r\n', "detect CRLF");
+assert(enc.detectEol('a\nb\n') == '\n', "detect LF");
+assert(enc.detectEol('a\rb\r') == '\r', "detect CR");
+assert(enc.convertEol('a\r\nb\nc\rd', '\n') == 'a\nb\nc\nd', "convert to LF");
+assert(enc.convertEol('a\nb\rc', '\r\n') == 'a\r\nb\r\nc', "convert to CRLF");
+assert(enc.convertEol('a\r\nb\nc', '\r') == 'a\rb\rc', "convert to CR");
+
+io.print("[PASS] test_p0_encoding_eol: " ++ tostring(#allCps) ++ " codepages + UTF8/16/GBK/Big5/SJIS/CP1252 + EOL OK");

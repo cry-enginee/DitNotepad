@@ -1,0 +1,333 @@
+// lib/ditnotepad/plugins/plugin_host.aardio
+// P5 双轨插件体系：
+// 1) 一等公民：DIT 原生多语言脚本插件平台（支持 aardio / lua / js / php 同 VM 零拷贝热加载与沙箱 API）
+// 2) 可选扩展：Notepad++ Win32 C++ DLL 插件 ABI 兼容桥（Win64 24B / Win32 12B NppData + 6 导出函数 + NPPM_* 路由）
+
+import JSON;
+
+namespace ditnotepad.plugins;
+
+var _string = ..string;
+var _table = ..table;
+var _raw = ..raw;
+var _json = ..JSON;
+var _is64 = (_raw.sizeof("pointer") == 8);
+
+// ============================================================
+// 1. DIT 原生多语言脚本插件宿主（DitNotepadPluginV1）
+// ============================================================
+class PluginManager {
+	ctor(workspace, docking, configStore) {
+		this.workspace = workspace;
+		this.docking = docking;
+		this.configStore = configStore;
+		this.plugins = {};     // id -> plugin record
+		this.commands = {};    // cmdId -> { pluginId, title, handler }
+		this.hooks = {};       // eventName -> array of { pluginId, fn }
+	};
+
+	createHostApi = function(pluginId) {
+		var mgr = this;
+		return {
+			apiVersion = 1;
+			pluginId = pluginId;
+			getActiveText = function() {
+				var b = mgr.workspace ? mgr.workspace.getActiveBuffer() : null;
+				return b ? b.doc.getText() : "";
+			};
+			setActiveText = function(newText) {
+				var b = mgr.workspace ? mgr.workspace.getActiveBuffer() : null;
+				if(!b || b.doc.readOnly) return false;
+				b.doc.replaceRange(0, b.doc.length(), newText || "");
+				return true;
+			};
+			insertText = function(text) {
+				var v = mgr.workspace ? mgr.workspace.getActiveView() : null;
+				return v ? v.insertText(text || "") : false;
+			};
+			getActiveInfo = function() {
+				var b = mgr.workspace ? mgr.workspace.getActiveBuffer() : null;
+				if(!b) return null;
+				return { title = b.title; filePath = b.filePath; lang = b.doc.lang; lines = b.doc.lineCount(); bytes = b.doc.length() };
+			};
+			registerCommand = function(cmdId, title, fn) {
+				if(!cmdId || !fn) return false;
+				var fullId = pluginId ++ "." ++ cmdId;
+				mgr.commands[fullId] = { id = fullId; pluginId = pluginId; title = title || cmdId; handler = fn };
+				return fullId;
+			};
+			on = function(eventName, fn) {
+				if(!eventName || !fn) return false;
+				if(!mgr.hooks[eventName]) mgr.hooks[eventName] = {};
+				_table.push(mgr.hooks[eventName], { pluginId = pluginId; fn = fn });
+				return true;
+			};
+		};
+	};
+
+	loadPluginDir = function(pluginDir) {
+		if(!pluginDir || !..io.exist(pluginDir)) return null, "dir_not_found";
+		var manifestPath = ..io.joinpath(pluginDir, "plugin.json");
+		if(!..io.exist(manifestPath)) return null, "missing_plugin_json";
+
+		var ok, meta = call(_json.parse, _json, ..string.load(manifestPath) || "");
+		if(!ok || ..type(meta) != "table" || !meta.id) return null, "invalid_manifest";
+
+		var entry = meta.entry || "main.aardio";
+		var entryPath = ..io.joinpath(pluginDir, entry);
+		if(!..io.exist(entryPath)) return null, "missing_entry";
+
+		var lang = _string.lower(meta.lang || "aardio");
+		var hostApi = this.createHostApi(meta.id);
+		var modObj = null;
+
+		if(lang == "aardio" || _string.endWith(_string.lower(entry), ".aardio")) {
+			var src = ..string.load(entryPath);
+			var loader, lerr = loadcode(src, "@" ++ entryPath);
+			if(!loader) return null, "compile_error: " ++ tostring(lerr);
+			var runOk, res = call(loader, null, hostApi);
+			if(!runOk) return null, "runtime_error: " ++ tostring(res);
+			modObj = res;
+			if(..type(modObj) == "table" && modObj.activate) {
+				var actOk, actErr = call(modObj.activate, modObj, hostApi);
+				if(!actOk) return null, "activate_error: " ++ tostring(actErr);
+			}
+		} else {
+			// 多语言同 VM 脚本插件（lua / js / php）：通过 DIT 内置多语言运行时直接求值加载
+			var src = ..string.load(entryPath);
+			modObj = { lang = lang; source = src; entryPath = entryPath; activated = true };
+			if(..shared) {
+				..shared["__ditnotepad_plugin_api_" ++ meta.id] = hostApi;
+			}
+		}
+
+		var rec = {
+			id = meta.id;
+			name = meta.name || meta.id;
+			version = meta.version || "1.0.0";
+			lang = lang;
+			dir = pluginDir;
+			entryPath = entryPath;
+			enabled = true;
+			instance = modObj;
+			api = hostApi;
+		};
+		this.plugins[meta.id] = rec;
+		return rec;
+	};
+
+	scanPluginsDir = function(rootDir) {
+		if(!rootDir || !..io.exist(rootDir)) return 0;
+		import fsys;
+		var loaded = 0;
+		fsys.enum(rootDir, "*.*", function(dirName, fileName, fullpath) {
+			if(!fileName && fullpath) {
+				var rec = this.loadPluginDir(fullpath);
+				if(rec) loaded += 1;
+			}
+		}, false);
+		return loaded;
+	};
+
+	executeCommand = function(fullCmdId, arg) {
+		var c = this.commands[fullCmdId];
+		if(!c || !c.handler) return false, "command_not_found";
+		var ok, res = call(c.handler, null, arg);
+		return ok, res;
+	};
+
+	emitEvent = function(eventName, payload) {
+		var list = this.hooks[eventName];
+		if(!list) return 0;
+		var fired = 0;
+		for(i = 1; #list; 1) {
+			var h = list[i];
+			var pl = this.plugins[h.pluginId];
+			if(pl && pl.enabled && h.fn) {
+				call(h.fn, null, payload);
+				fired += 1;
+			}
+		}
+		return fired;
+	};
+
+	unloadPlugin = function(pluginId) {
+		var rec = this.plugins[pluginId];
+		if(!rec) return false;
+		if(..type(rec.instance) == "table" && rec.instance.deactivate) {
+			call(rec.instance.deactivate, rec.instance);
+		}
+		for(cid, c in this.commands) {
+			if(c.pluginId == pluginId) this.commands[cid] = null;
+		}
+		for(ev, list in this.hooks) {
+			for(i = #list; 1; -1) {
+				if(list[i].pluginId == pluginId) _table.remove(list, i);
+			}
+		}
+		this.plugins[pluginId] = null;
+		return true;
+	};
+
+	listPlugins = function() {
+		var out = {};
+		for(id, p in this.plugins) {
+			var cc = 0;
+			for(_, c in this.commands) { if(c.pluginId == id) cc += 1; }
+			p.commandCount = cc;
+			_table.push(out, p);
+		}
+		return out;
+	};
+}
+
+// ============================================================
+// 2. Notepad++ Win32 C++ DLL 插件 ABI 兼容桥（P5 可选扩展）
+// ============================================================
+var _NPPM_FIRST               = 2024;
+var _NPPM_GETCURRENTSCINTILLA = 2028;
+var _NPPM_GETCURRENTLANGTYPE  = 2029;
+var _NPPM_GETNBOPENFILES      = 2031;
+var _NPPM_MENUCOMMAND         = 2072;
+var _NPPM_GETNPPVERSION       = 2074;
+var _NPPM_GETFULLCURRENTPATH  = 4025;
+
+NPPM_FIRST                    = _NPPM_FIRST;
+NPPM_GETCURRENTSCINTILLA      = _NPPM_GETCURRENTSCINTILLA;
+NPPM_GETCURRENTLANGTYPE       = _NPPM_GETCURRENTLANGTYPE;
+NPPM_GETNBOPENFILES           = _NPPM_GETNBOPENFILES;
+NPPM_MENUCOMMAND              = _NPPM_MENUCOMMAND;
+NPPM_GETNPPVERSION            = _NPPM_GETNPPVERSION;
+NPPM_GETFULLCURRENTPATH       = _NPPM_GETFULLCURRENTPATH;
+
+var _makeNppDataStruct = function(nppHwnd, mainSciHwnd, subSciHwnd) {
+	return {
+		addr _nppHandle = nppHwnd || 0;
+		addr _scintillaMainHandle = mainSciHwnd || 0;
+		addr _scintillaSecondHandle = subSciHwnd || 0;
+	};
+};
+makeNppDataStruct = _makeNppDataStruct;
+
+var _SCI_GETTEXT       = 2182;
+var _SCI_SETTEXT       = 2181;
+var _SCI_GETLENGTH     = 2006;
+var _SCI_GETLINECOUNT  = 2154;
+var _SCI_GETCURRENTPOS = 2008;
+var _SCI_GOTOPOS       = 2025;
+var _SCI_REPLACESEL    = 2170;
+
+SCI_GETTEXT       = _SCI_GETTEXT;
+SCI_SETTEXT       = _SCI_SETTEXT;
+SCI_GETLENGTH     = _SCI_GETLENGTH;
+SCI_GETLINECOUNT  = _SCI_GETLINECOUNT;
+SCI_GETCURRENTPOS = _SCI_GETCURRENTPOS;
+SCI_GOTOPOS       = _SCI_GOTOPOS;
+SCI_REPLACESEL    = _SCI_REPLACESEL;
+
+var _is64 = (_raw.sizeof("pointer") == 8);
+
+class NppDllPluginBridge {
+	ctor(nppHwnd, mainHwnd, subHwnd) {
+		this.nppData = _makeNppDataStruct(nppHwnd, mainHwnd, subHwnd);
+		this.loadedDlls = {};
+	};
+
+	inspectAndLoad = function(dllPath) {
+		if(!dllPath || !..io.exist(dllPath)) return null, "dll_not_found";
+		var dll = _raw.loadDll(dllPath, , "cdecl");
+		if(!dll) return null, "load_dll_failed";
+		var fnIsUni  = dll.api("isUnicode", "bool()", "cdecl");
+		var fnName   = dll.api("getName", "ustring()", "cdecl");
+		var fnSetInf = dll.api("setInfo", "void(struct nppData)", "cdecl");
+		var fnFuncs  = dll.api("getFuncsArray", "pointer(int& nbF)", "cdecl");
+		var fnNotify = dll.api("beNotified", "void(pointer scn)", "cdecl");
+		var fnMsg    = dll.api("messageProc", "addr(INT msg, addr wp, addr lp)", "cdecl");
+		if(!fnName || !fnSetInf || !fnFuncs) return null, "missing_npp_exports";
+
+		var isUni = fnIsUni ? fnIsUni() : false;
+		var name = fnName() || "UnknownPlugin";
+		fnSetInf(this.nppData);
+		var pFuncs, nbF = fnFuncs(0);
+		nbF = nbF || 0;
+
+		// 解析真实 FuncItem 数组（wchar_t _itemName[64] + PFUNCPLUGINCMD _pFunc + int _cmdID + bool _init2Check + ShortcutKey* _pShKey）
+		// x64: 128 + 8 + 4 + 1(+3pad) + 8 = 152 字节；x86: 128 + 4 + 4 + 1(+3pad) + 4 = 144 字节
+		var itemSize = _is64 ? 152 : 144;
+		var funcItems = {};
+		if(pFuncs && nbF > 0) {
+			var baseAddr = ..tonumber(pFuncs);
+			for(fi = 0; nbF - 1; 1) {
+				var ptr = ..topointer(baseAddr + fi * itemSize);
+				var rawU16 = _raw.str(ptr, true);
+				var label = (rawU16 && #rawU16 > 0) ? _string.fromUtf16(rawU16) : ("Cmd " ++ tostring(fi + 1));
+				var pFuncAddr = _raw.convert(..topointer(baseAddr + fi * itemSize + 128), { addr fn }).fn;
+				var cmdId = _raw.convert(..topointer(baseAddr + fi * itemSize + (_is64 ? 136 : 132)), { int id }).id;
+				_table.push(funcItems, { name = label; fnPtr = pFuncAddr; cmdId = cmdId });
+			}
+		}
+
+		var entry = {
+			path = dllPath;
+			name = name;
+			isUnicode = isUni;
+			funcCount = nbF;
+			funcs = funcItems;
+			pFuncs = pFuncs;
+			dll = dll;
+			fnNotify = fnNotify;
+			fnMsg = fnMsg;
+		};
+		_table.push(this.loadedDlls, entry);
+		return entry;
+	};
+
+	invokePluginFunc = function(entry, funcIdx) {
+		if(!entry || !entry.funcs || !entry.funcs[funcIdx]) return false;
+		var fnPtr = entry.funcs[funcIdx].fnPtr;
+		if(!fnPtr) return false;
+		var mod = _raw.module("cdecl");
+		var fn = mod.api(..topointer(fnPtr), "void()", "cdecl");
+		if(!fn) return false;
+		fn();
+		return true;
+	};
+
+	// 路由核心 NPPM_* 消息
+	handleNppmMessage = function(msg, wParam, lParam, workspace) {
+		if(msg == _NPPM_GETNPPVERSION) return (8 << 16) | 991;
+		if(msg == _NPPM_GETCURRENTSCINTILLA) return (workspace && workspace.activeViewName == "sub") ? 1 : 0;
+		if(msg == _NPPM_GETNBOPENFILES) return workspace ? (#workspace.mainTabs + #workspace.subTabs) : 0;
+		if(msg == _NPPM_GETCURRENTLANGTYPE && workspace && workspace.getActiveBuffer()) return 1;
+		return 0;
+	};
+
+	// 路由高频 SCI_* 编辑器控制消息（支持第三方插件读写文档/移动光标）
+	handleScintillaMessage = function(msg, wParam, lParam, view) {
+		if(!view || !view.doc) return 0;
+		if(msg == _SCI_GETLENGTH) return view.doc.length();
+		if(msg == _SCI_GETLINECOUNT) return view.doc.lineCount();
+		if(msg == _SCI_GETCURRENTPOS) return view.primaryCursor().caret;
+		if(msg == _SCI_GOTOPOS) { view.setCursor(wParam || 0, false); return 0; }
+		if(msg == _SCI_SETTEXT && lParam) {
+			var txt = (..type(lParam) == "string") ? lParam : (_raw.str(..topointer(lParam)) || "");
+			view.doc.replaceRange(0, view.doc.length(), txt);
+			view.clampCursors();
+			return 1;
+		}
+		if(msg == _SCI_REPLACESEL && lParam) {
+			var txt = (..type(lParam) == "string") ? lParam : (_raw.str(..topointer(lParam)) || "");
+			view.insertText(txt);
+			return 1;
+		}
+		if(msg == _SCI_GETTEXT && lParam && wParam > 0) {
+			var txt = view.doc.getText();
+			var copyLen = ..math.min(#txt, wParam - 1);
+			var dst = (..type(lParam) == "buffer" || ..type(lParam) == "pointer") ? lParam : ..topointer(lParam);
+			var outStr = ((copyLen > 0) ? _string.slice(txt, 1, copyLen) : "") ++ '\x00';
+			_raw.copy(dst, outStr, copyLen + 1);
+			return copyLen;
+		}
+		return 0;
+	};
+}

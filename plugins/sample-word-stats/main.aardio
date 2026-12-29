@@ -1,0 +1,24 @@
+// plugins/sample-word-stats/main.aardio
+// DIT 原生插件示例：注册字数统计与一键添加头部注释命令，并订阅文档保存事件
+
+var hostApi = ...;
+var saveCount = 0;
+
+return {
+	activate = function(api) {
+		api.registerCommand("countWords", "Count Words in Active Document", function() {
+			var txt = api.getActiveText();
+			var words = 0;
+			for w in string.gmatch(txt, "\w+") words += 1;
+			return { words = words; bytes = #txt; saveEvents = saveCount };
+		});
+		api.registerCommand("prependBanner", "Prepend DitNotepad Banner", function() {
+			var cur = api.getActiveText();
+			return api.setActiveText('// [DitNotepad Plugin Banner]\r\n' ++ cur);
+		});
+		api.on("onDocSave", function(info) {
+			saveCount += 1;
+		});
+	};
+	deactivate = function() {};
+};

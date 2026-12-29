@@ -1,0 +1,830 @@
+// lib/ditnotepad/ui/preferences_center.aardio
+// 现代 Direct2D 主题一体 24 页配置中心（与 Notepad++ 24 页完全对应）
+// 支持：真实开关(Toggle)、下拉选项(Enum)、数值步进器(Int)、文本输入(String/List)、鼠标滚轮、恢复本页默认、即时应用并原子保存
+
+import win.ui;
+import ditnotepad.d2d.d2d1;
+import ditnotepad.ui.theme_manager;
+import ditnotepad.persistence.session_config;
+
+namespace ditnotepad.ui;
+
+var _raw = ..raw;
+var _math = ..math;
+var _string = ..string;
+var _table = ..table;
+
+var _u32 = _raw.loadDll("user32.dll");
+var _apiBeginPaint     = _u32.api("BeginPaint", "addr(addr hwnd, pointer ps)");
+var _apiEndPaint       = _u32.api("EndPaint", "bool(addr hwnd, pointer ps)");
+var _apiInvalidateRect = _u32.api("InvalidateRect", "bool(addr hwnd, pointer rc, bool erase)");
+var _apiGetClientRect  = _u32.api("GetClientRect", "bool(addr hwnd, struct& rc)");
+var _apiSetWindowPos   = _u32.api("SetWindowPos", "bool(addr hwnd, addr after, int x, int y, int cx, int cy, INT flags)");
+var _apiSysParamsInfoW = _u32.api("SystemParametersInfoW", "bool(INT act, INT param, struct& rc, INT winIni)");
+var _apiGetDpiForWin   = null;
+try { _apiGetDpiForWin = _u32.api("GetDpiForWindow", "INT(addr hwnd)"); } catch(e) {}
+var _apiGetKeyState    = _u32.api("GetKeyState", "word(int vk)");
+
+var _signedLo16 = function(v) { var x = v & 0xFFFF; return (x >= 0x8000) ? (x - 0x10000) : x; };
+var _signedHi16 = function(v) { var x = (v >> 16) & 0xFFFF; return (x >= 0x8000) ? (x - 0x10000) : x; };
+
+// 24 页完整结构化配置定义（严格映射 ConfigStore.prefs 的全部 24 个分类与字段）
+var _PREF_SCHEMA = {
+	{
+		sec = "general"; title = "常规"; sub = "General"; desc = "界面语言、顶栏菜单与底部状态栏显示设置";
+		items = {
+			{ key = "localization"; label = "界面语言"; desc = "菜单、工具栏与对话框的本地化显示语言"; kind = "enum"; def = "chineseSimplified";
+			  options = { { v="chineseSimplified"; t="简体中文" }; { v="english"; t="English" }; { v="chineseTraditional"; t="繁體中文" }; { v="japanese"; t="日本語" } } };
+			{ key = "hideMenuBar"; label = "隐藏顶部菜单栏"; desc = "隐藏顶栏菜单以获得更大编辑视野"; kind = "bool"; def = false };
+			{ key = "showStatusBar"; label = "显示底部状态栏"; desc = "显示语言、字数、行列、换行符、编码与 DPI 指示"; kind = "bool"; def = true };
+		};
+	};
+	{
+		sec = "toolbar"; title = "工具栏"; sub = "Toolbar"; desc = "矢量图标工具栏可见性、图标尺寸与配色方案";
+		items = {
+			{ key = "visible"; label = "显示顶部工具栏"; desc = "在菜单栏下方显示常用功能矢量图标按钮"; kind = "bool"; def = true };
+			{ key = "iconSet"; label = "图标风格与尺寸"; desc = "Direct2D 纯矢量 Fluent 图标尺寸"; kind = "enum"; def = "fluent_small";
+			  options = { { v="fluent_small"; t="Fluent 标准矢量 (16px)" }; { v="fluent_large"; t="Fluent 大号矢量 (20px)" }; { v="standard"; t="经典紧凑" } } };
+			{ key = "colorScheme"; label = "图标配色风格"; desc = "工具栏图标强调色渲染模式"; kind = "enum"; def = "default";
+			  options = { { v="default"; t="跟随当前主题" }; { v="accent"; t="主题高亮强调" }; { v="monochrome"; t="极简纯色" } } };
+		};
+	};
+	{
+		sec = "tabBar"; title = "标签栏"; sub = "Tab Bar"; desc = "多标签页布局、关闭交互与固定标签设置";
+		items = {
+			{ key = "showCloseBtn"; label = "每个标签显示关闭按钮 (×)"; desc = "在标签右侧显示快捷关闭按钮"; kind = "bool"; def = true };
+			{ key = "doubleClickClose"; label = "双击标签关闭文档"; desc = "允许鼠标左键双击标签页直接关闭"; kind = "bool"; def = false };
+			{ key = "pinEnabled"; label = "启用固定标签功能"; desc = "允许固定常用标签到左侧防止误关"; kind = "bool"; def = true };
+			{ key = "multiLine"; label = "多行标签栏"; desc = "标签过多时自动折行显示而非横向滚动"; kind = "bool"; def = false };
+			{ key = "vertical"; label = "垂直标签栏"; desc = "将文档标签栏改为垂直侧边排列"; kind = "bool"; def = false };
+			{ key = "reduce"; label = "紧凑标签高度"; desc = "减小标签页上下内边距以节省垂直空间"; kind = "bool"; def = false };
+		};
+	};
+	{
+		sec = "editing1"; title = "编辑 1"; sub = "Editing 1"; desc = "光标外观、自动换行方式、字体平滑与虚拟空间";
+		items = {
+			{ key = "caretWidth"; label = "插入光标宽度"; desc = "垂直光标竖线像素宽度 (1–4)"; kind = "int"; min = 1; max = 4; step = 1; unit = "px"; def = 2 };
+			{ key = "caretBlinkRate"; label = "光标闪烁间隔"; desc = "光标闪烁周期毫秒数"; kind = "int"; min = 200; max = 1200; step = 100; unit = "ms"; def = 600 };
+			{ key = "lineWrapMethod"; label = "自动换行对齐方式"; desc = "长行折行后的续行缩进策略"; kind = "enum"; def = "default";
+			  options = { { v="default"; t="默认顶格对齐" }; { v="aligned"; t="与首行缩进对齐" }; { v="indent"; t="额外缩进一级" } } };
+			{ key = "smoothFont"; label = "启用 DirectWrite 字体平滑"; desc = "使用 ClearType 亚像素抗锯齿渲染代码"; kind = "bool"; def = true };
+			{ key = "virtualSpace"; label = "启用虚拟编辑空间"; desc = "允许光标停留在行尾空白之后的列位置"; kind = "bool"; def = true };
+		};
+	};
+	{
+		sec = "editing2"; title = "编辑 2"; sub = "Editing 2"; desc = "多光标编辑、行变更历史与行尾显示";
+		items = {
+			{ key = "multiEditing"; label = "启用多光标编辑 (Ctrl+点击)"; desc = "支持同时在多个位置并发输入、删除与粘贴"; kind = "bool"; def = true };
+			{ key = "changeHistory"; label = "变更历史显示模式"; desc = "在行号边距用黄/绿竖条标记未保存与已保存修改"; kind = "enum"; def = "marginIndicator";
+			  options = { { v="marginIndicator"; t="边距色条 + 指示器" }; { v="margin"; t="仅边距色条" }; { v="none"; t="关闭变更历史" } } };
+			{ key = "selectedTextScroll"; label = "选中文本平滑滚动"; desc = "拖拽选区超出视口边缘时自动平滑滚动"; kind = "bool"; def = true };
+			{ key = "eolCustomColor"; label = "自定义行尾符颜色"; desc = "使用独立高对比颜色绘制 CRLF / LF 徽章"; kind = "bool"; def = false };
+		};
+	};
+	{
+		sec = "darkMode"; title = "暗色模式与主题"; sub = "Dark Mode"; desc = "深色/浅色外观模式、色调与配色主题切换";
+		items = {
+			{ key = "mode"; label = "外观模式"; desc = "选择深色界面、浅色界面或跟随 Windows 系统"; kind = "enum"; def = "dark";
+			  options = { { v="dark"; t="深色模式 (Dark)" }; { v="light"; t="浅色模式 (Light)" }; { v="follow"; t="跟随 Windows 系统" } } };
+			{ key = "themeName"; label = "编辑器配色主题"; desc = "选择内置现代主题或 Notepad++ 经典 XML 主题"; kind = "enum"; def = "ModernDark";
+			  options = {
+				{ v="ModernDark"; t="ModernDark (默认深色)" };
+				{ v="Default (stylers.xml)"; t="Default Light (经典浅色)" };
+				{ v="DarkModeDefault"; t="DarkModeDefault (N++ 深色)" };
+				{ v="Obsidian"; t="Obsidian" };
+				{ v="Monokai"; t="Monokai" };
+				{ v="Solarized"; t="Solarized" };
+				{ v="Solarized-light"; t="Solarized Light" };
+				{ v="Bespin"; t="Bespin" };
+				{ v="Vibrant Ink"; t="Vibrant Ink" };
+			  } };
+			{ key = "tone"; label = "深色背景色调"; desc = "暗色模式下的界面主基调"; kind = "enum"; def = "black";
+			  options = { { v="black"; t="纯黑石墨" }; { v="blue"; t="深海蓝灰" }; { v="olive"; t="橄榄深灰" }; { v="purple"; t="暮光暗紫" } } };
+			{ key = "followWindows"; label = "自动跟随 Windows 暗色开关"; desc = "系统切换深/浅色模式时自动同步"; kind = "bool"; def = false };
+		};
+	};
+	{
+		sec = "margins"; title = "边距与参考线"; sub = "Margins"; desc = "行号栏、书签边距、代码折叠图标与垂直列标尺";
+		items = {
+			{ key = "lineNumber"; label = "显示行号边距"; desc = "在编辑区最左侧显示当前文档行号"; kind = "bool"; def = true };
+			{ key = "dynamicWidth"; label = "行号列宽动态自适应"; desc = "随总行数位数自动伸缩行号区宽度"; kind = "bool"; def = true };
+			{ key = "bookmark"; label = "显示书签边距"; desc = "点击行号旁边距快速打点/取消书签"; kind = "bool"; def = true };
+			{ key = "folderStyle"; label = "代码折叠图标样式"; desc = "边距折叠/展开按钮的视觉外观"; kind = "enum"; def = "box";
+			  options = { { v="box"; t="方框树形 (Box Tree)" }; { v="circle"; t="圆形树形 (Circle)" }; { v="arrow"; t="简洁箭头 (Arrow)" }; { v="none"; t="隐藏折叠栏" } } };
+			{ key = "verticalEdgeCols"; label = "垂直参考线列位置"; desc = "多个列号用逗号分隔（如 80, 120）"; kind = "intlist"; def = { 80; 120 } };
+		};
+	};
+	{
+		sec = "newDoc"; title = "新建文档"; sub = "New Document"; desc = "新建空白标签页时的默认换行符、编码与语法语言";
+		items = {
+			{ key = "defaultEol"; label = "默认行尾格式 (EOL)"; desc = "新建文档默认使用的换行符类型"; kind = "enum"; def = "CRLF";
+			  options = { { v="CRLF"; t="Windows (CR LF)" }; { v="LF"; t="Unix / Linux (LF)" }; { v="CR"; t="Macintosh (CR)" } } };
+			{ key = "defaultEncoding"; label = "默认字符编码"; desc = "新建文档默认保存编码"; kind = "enum"; def = "utf8";
+			  options = { { v="utf8"; t="UTF-8 (无 BOM)" }; { v="utf8_bom"; t="UTF-8-BOM" }; { v="utf16_le"; t="UTF-16 LE BOM" }; { v="gb2312"; t="GB2312 / GBK" } } };
+			{ key = "defaultLang"; label = "默认语法高亮语言"; desc = "新建未命名文档的初始语法模式"; kind = "enum"; def = "plain";
+			  options = { { v="plain"; t="Plain Text" }; { v="markdown"; t="Markdown (.md)" }; { v="aardio"; t="aardio (DIT)" }; { v="cpp"; t="C / C++" }; { v="python"; t="Python" }; { v="json"; t="JSON" } } };
+		};
+	};
+	{
+		sec = "defaultDir"; title = "默认目录"; sub = "Default Directory"; desc = "打开与保存文件对话框的默认起始路径";
+		items = {
+			{ key = "mode"; label = "默认打开/保存目录策略"; desc = "决定文件对话框初始定位的文件夹"; kind = "enum"; def = "followCurrent";
+			  options = { { v="followCurrent"; t="跟随当前文档所在目录" }; { v="lastUsed"; t="记住上次使用的目录" }; { v="custom"; t="始终使用下方自定义目录" } } };
+			{ key = "customDir"; label = "自定义默认目录路径"; desc = "当策略设为自定义目录时生效"; kind = "str"; def = "" };
+		};
+	};
+	{
+		sec = "recentFiles"; title = "最近文件历史"; sub = "Recent Files History"; desc = "文件菜单中最近打开文件 (MRU) 的条数与显示长度";
+		items = {
+			{ key = "maxCount"; label = "最大历史记录条数"; desc = "保留最近打开文件的数量上限 (0–30)"; kind = "int"; min = 0; max = 30; step = 5; unit = "条"; def = 30 };
+			{ key = "maxDispLen"; label = "路径最大显示字符数"; desc = "0 表示显示完整路径"; kind = "int"; min = 0; max = 260; step = 20; unit = "字"; def = 0 };
+			{ key = "inSubmenu"; label = "折叠到子菜单中显示"; desc = "避免文件菜单过长"; kind = "bool"; def = false };
+		};
+	};
+	{
+		sec = "fileAssoc"; title = "文件关联"; sub = "File Association"; desc = "配置希望用 DitNotepad 快速关联的扩展名列表";
+		items = {
+			{ key = "extensions"; label = "关联扩展名列表"; desc = "逗号分隔，如 .txt, .md, .aardio, .json"; kind = "strlist"; def = {} };
+		};
+	};
+	{
+		sec = "language"; title = "语言菜单"; sub = "Language"; desc = "顶栏语言菜单的展示方式与忽略语言列表";
+		items = {
+			{ key = "compactMenu"; label = "启用紧凑语言菜单"; desc = "按常用程度与字母分组精简展示 96 种语言"; kind = "bool"; def = true };
+			{ key = "excludedLangs"; label = "隐藏的语言列表"; desc = "逗号分隔不常用的语言 ID"; kind = "strlist"; def = {} };
+		};
+	};
+	{
+		sec = "indentation"; title = "缩进设置"; sub = "Indentation"; desc = "制表符宽度、空格替换 Tab 与智能自动缩进";
+		items = {
+			{ key = "tabSize"; label = "制表符宽度 (Tab Size)"; desc = "每个 Tab 对应的显示列数 (1–16)"; kind = "int"; min = 1; max = 16; step = 1; unit = "格"; def = 4 };
+			{ key = "replaceBySpace"; label = "按 Tab 键插入空格"; desc = "用等宽空格替代 \\t 制表符"; kind = "bool"; def = false };
+			{ key = "autoIndent"; label = "回车自动缩进模式"; desc = "换行时保持或智能增加代码缩进"; kind = "enum"; def = "advanced";
+			  options = { { v="advanced"; t="智能语言缩进 (花括号/冒号)" }; { v="basic"; t="基础缩进 (沿用上一行)" }; { v="none"; t="关闭自动缩进" } } };
+		};
+	};
+	{
+		sec = "highlighting"; title = "高亮匹配"; sub = "Highlighting"; desc = "智能双击高亮、括号配对与 XML/HTML 标签配对";
+		items = {
+			{ key = "smartHighlight"; label = "启用智能词高亮"; desc = "双击或选中单词时自动高亮全文相同词"; kind = "bool"; def = true };
+			{ key = "matchCase"; label = "智能高亮区分大小写"; desc = "仅高亮大小写完全一致的匹配项"; kind = "bool"; def = false };
+			{ key = "wholeWord"; label = "智能高亮全词匹配"; desc = "仅匹配完整标识符边界"; kind = "bool"; def = true };
+			{ key = "matchBraces"; label = "高亮配对括号 () [] {}"; desc = "光标紧邻括号时框选对应配对括号"; kind = "bool"; def = true };
+			{ key = "matchTags"; label = "高亮配对 HTML/XML 标签"; desc = "自动配对开始标签与结束标签"; kind = "bool"; def = true };
+		};
+	};
+	{
+		sec = "print"; title = "打印设置"; sub = "Print"; desc = "打印配色方案、行号开关与页眉/页脚变量模板";
+		items = {
+			{ key = "colorMode"; label = "打印色彩模式"; desc = "控制语法高亮颜色在纸面上的输出方式"; kind = "enum"; def = "wysiwyg";
+			  options = { { v="wysiwyg"; t="所见即所得 (WYSIWYG)" }; { v="invert"; t="反色打印 (暗色转白底)" }; { v="bw"; t="白底纯黑文字" }; { v="noBg"; t="保留语法色无背景" } } };
+			{ key = "printLineNumber"; label = "打印时包含行号"; desc = "在每行左侧打印文档行号"; kind = "bool"; def = true };
+			{ key = "headerLeft"; label = "页眉左侧模板"; desc = "支持 $(FULL_CURRENT_PATH) 等变量"; kind = "str"; def = "$(FULL_CURRENT_PATH)" };
+			{ key = "footerRight"; label = "页脚右侧模板"; desc = "支持 $(CURRENT_PRINTING_PAGE) 等变量"; kind = "str"; def = "Page $(CURRENT_PRINTING_PAGE)" };
+		};
+	};
+	{
+		sec = "searching"; title = "搜索选项"; sub = "Searching"; desc = "查找/替换对话框自动填充、循环搜索与字体选项";
+		items = {
+			{ key = "fillFindWithSel"; label = "自动用选中文本填充查找框"; desc = "按 Ctrl+F 时自动带入当前选中词"; kind = "bool"; def = true };
+			{ key = "wrapAround"; label = "默认启用循环查找"; desc = "查到文件末尾时自动从文件头继续"; kind = "bool"; def = true };
+			{ key = "monospacedFont"; label = "查找框使用等宽字体"; desc = "方便阅读 PCRE2 正则表达式与转义序列"; kind = "bool"; def = true };
+			{ key = "stayOpenAfterFind"; label = "查找到结果后保持对话框打开"; desc = "连续查找替换时不自动收起窗口"; kind = "bool"; def = false };
+		};
+	};
+	{
+		sec = "backup"; title = "备份与崩溃快照"; sub = "Backup"; desc = "未保存内容的后台周期快照恢复与保存前自动备份";
+		items = {
+			{ key = "snapshotEnabled"; label = "启用周期快照与崩溃无损恢复"; desc = "意外关闭或重启时自动恢复全部未保存标签"; kind = "bool"; def = true };
+			{ key = "snapshotIntervalMs"; label = "快照自动保存周期"; desc = "后台定时落盘间隔（毫秒）"; kind = "int"; min = 2000; max = 60000; step = 1000; unit = "ms"; def = 7000 };
+			{ key = "backupOnSave"; label = "保存文件时自动备份"; desc = "覆盖原文件前创建 .bak 备份副本"; kind = "enum"; def = "none";
+			  options = { { v="none"; t="不创建额外备份" }; { v="simple"; t="简单备份 (.bak)" }; { v="verbose"; t="带时间戳详细备份" } } };
+			{ key = "customBackupDir"; label = "自定义备份目录"; desc = "留空则使用默认 config/backup 目录"; kind = "str"; def = "" };
+		};
+	};
+	{
+		sec = "autoCompletion"; title = "自动补全"; sub = "Auto-Completion"; desc = "代码补全弹窗、函数参数提示与括号/引号自动闭合";
+		items = {
+			{ key = "enabled"; label = "启用输入自动补全"; desc = "融合文档词库与 34 套语言 APIs/*.xml"; kind = "bool"; def = true };
+			{ key = "fromNthChar"; label = "触发补全最小字符数"; desc = "连续输入第 N 个字符后触发候选列表 (1–6)"; kind = "int"; min = 1; max = 6; step = 1; unit = "字"; def = 1 };
+			{ key = "funcParamsHint"; label = "输入括号时显示函数参数提示"; desc = "输入 ( 后弹出 Calltip 参数签名"; kind = "bool"; def = true };
+			{ key = "autoCloseParens"; label = "自动闭合括号 () [] {}"; desc = "输入左括号自动补齐右括号"; kind = "bool"; def = true };
+			{ key = "autoCloseQuotes"; label = '自动闭合引号 "" / \'\''; desc = "输入左引号自动补齐右引号"; kind = "bool"; def = true };
+			{ key = "autoCloseHtml"; label = "自动闭合 HTML/XML 标签"; desc = "输入 <tag> 自动补齐 </tag>"; kind = "bool"; def = true };
+		};
+	};
+	{
+		sec = "multiInstance"; title = "多实例与日期格式"; sub = "Multi-Instance & Date"; desc = "程序多开策略与自定义日期时间插入格式";
+		items = {
+			{ key = "mode"; label = "多实例运行模式"; desc = "控制再次双击启动程序时的窗口行为"; kind = "enum"; def = "mono";
+			  options = { { v="mono"; t="单实例模式 (复用主窗口)" }; { v="multi"; t="允许打开多个独立窗口" }; { v="multiDate"; t="按会话独立多实例" } } };
+			{ key = "dateTimeFormat"; label = "插入日期时间格式模板"; desc = "strftime 模板（如 %Y-%m-%d %H:%M:%S）"; kind = "str"; def = "%Y-%m-%d %H:%M:%S" };
+		};
+	};
+	{
+		sec = "delimiter"; title = "定界符"; sub = "Delimiter"; desc = "Ctrl+双击快速选中成对定界符之间的文本";
+		items = {
+			{ key = "open"; label = "起始定界符"; desc = "例如 ( 或 [ 或 <"; kind = "str"; def = "(" };
+			{ key = "close"; label = "结束定界符"; desc = "例如 ) 或 ] 或 >"; kind = "str"; def = ")" };
+			{ key = "multiLine"; label = "允许跨多行匹配定界符"; desc = "开启后可在多行代码块间配对选中"; kind = "bool"; def = false };
+		};
+	};
+	{
+		sec = "performance"; title = "大文件性能保护"; sub = "Performance"; desc = "打开数百 MB 超大日志/数据文件时的自动性能保护阈值";
+		items = {
+			{ key = "largeFileThresholdMB"; label = "大文件保护阈值"; desc = "超过此体积自动启用大文件极速模式"; kind = "int"; min = 10; max = 1024; step = 10; unit = "MB"; def = 200 };
+			{ key = "disableWordWrap"; label = "大文件自动关闭自动换行"; desc = "避免超长文件全量折行排版开销"; kind = "bool"; def = true };
+			{ key = "disableAutoComplete"; label = "大文件禁用自动补全"; desc = "跳过大文件全词库扫描"; kind = "bool"; def = true };
+			{ key = "disableSmartHighlight"; label = "大文件禁用智能词高亮"; desc = "提升大文件选区与滚动流畅度"; kind = "bool"; def = true };
+			{ key = "disableUrlDetect"; label = "大文件禁用超链接扫描"; desc = "降低大文件逐行正则开销"; kind = "bool"; def = true };
+			{ key = "suppress2GBWarning"; label = "静默忽略 2GB 文件告警"; desc = "打开超大文件时不额外弹窗提示"; kind = "bool"; def = false };
+		};
+	};
+	{
+		sec = "cloudLink"; title = "云同步与超链接"; sub = "Cloud & Link"; desc = "配置文件云盘同步目录与编辑器内可点击 URL 协议";
+		items = {
+			{ key = "clickableLinks"; label = "启用编辑器可点击超链接"; desc = "自动识别并高亮 URL，支持快捷打开"; kind = "bool"; def = true };
+			{ key = "uriSchemes"; label = "识别的 URI 协议列表"; desc = "空格分隔协议前缀"; kind = "str"; def = "http: https: ftp: mailto: file:" };
+			{ key = "cloudPath"; label = "云同步配置目录"; desc = "指向 OneDrive / Dropbox 等同步文件夹"; kind = "str"; def = "" };
+		};
+	};
+	{
+		sec = "searchEngine"; title = "搜索引擎"; sub = "Search Engine"; desc = "选中文本一键在线搜索时使用的默认搜索引擎";
+		items = {
+			{ key = "provider"; label = "默认搜索引擎"; desc = "选择常用在线搜索服务"; kind = "enum"; def = "duckduckgo";
+			  options = { { v="duckduckgo"; t="DuckDuckGo" }; { v="google"; t="Google" }; { v="bing"; t="Bing 必应" }; { v="baidu"; t="百度" }; { v="custom"; t="自定义 URL" } } };
+			{ key = "customUrl"; label = "自定义搜索 URL 模板"; desc = "使用 $(CURRENT_WORD) 作为查询占位符"; kind = "str"; def = "" };
+		};
+	};
+	{
+		sec = "misc"; title = "其他设置"; sub = "MISC."; desc = "GPU 渲染引擎、编码自动探测与外部文件修改监控";
+		items = {
+			{ key = "directWriteEngine"; label = "文本渲染加速引擎"; desc = "Direct2D + DirectWrite GPU 硬件渲染模式"; kind = "enum"; def = "direct2d";
+			  options = { { v="direct2d"; t="Direct2D + DirectWrite GPU (推荐)" }; { v="directwrite"; t="DirectWrite 兼容模式" } } };
+			{ key = "autoDetectEncoding"; label = "打开文件自动探测编码"; desc = "自动识别 UTF-8 / UTF-16 / GBK / Big5 / Shift-JIS"; kind = "bool"; def = true };
+			{ key = "fileStatusAutoDetect"; label = "自动检测磁盘外部文件修改"; desc = "文件被其他程序修改时提示重新加载"; kind = "bool"; def = true };
+			{ key = "sessionExt"; label = "会话文件默认扩展名"; desc = "保存/加载工作区会话的文件后缀"; kind = "str"; def = ".session" };
+		};
+	};
+};
+
+PREF_SCHEMA = _PREF_SCHEMA;
+
+var _cloneValue;
+_cloneValue = function(v) {
+	if(..type(v) != "table") return v;
+	var out = {};
+	for(k, val in v) out[k] = _cloneValue(val);
+	return out;
+};
+
+var _formatListVal = function(v) {
+	if(..type(v) != "table") return tostring(v || "");
+	var parts = {};
+	for(i = 1; #v; 1) _table.push(parts, tostring(v[i]));
+	return _string.join(parts, ", ");
+};
+
+var _parseListVal = function(text, isInt) {
+	var out = {};
+	if(!text || #text == 0) return out;
+	for tok in _string.gmatch(text, "[^,;]+") {
+		var t = _string.trim(tok);
+		if(#t > 0) {
+			if(isInt) {
+				var n = ..tonumber(t);
+				if(n !== null) _table.push(out, _math.floor(n));
+			} else {
+				_table.push(out, t);
+			}
+		}
+	}
+	return out;
+};
+
+var _findOptionLabel = function(opts, val) {
+	if(!opts) return tostring(val || "");
+	for(i = 1; #opts; 1) {
+		if(opts[i].v == val) return opts[i].t;
+	}
+	return tostring(val || "");
+};
+
+// 创建现代 Direct2D 主题一体 24 页配置中心对话框
+createD2DPreferencesDialog = function(parentHwnd, isDark, configStore, onApply, themeObj) {
+	var theme = themeObj || (isDark ? ..ditnotepad.ui.defaultDark() : ..ditnotepad.ui.defaultLight());
+
+	// 工作副本：支持修改、取消回滚、恢复本页默认、点击“应用并保存”写入 ConfigStore
+	var draft = {};
+	for(p = 1; #_PREF_SCHEMA; 1) {
+		var sec = _PREF_SCHEMA[p].sec;
+		draft[sec] = {};
+		var src = (configStore && configStore.prefs && configStore.prefs[sec]) ? configStore.prefs[sec] : null;
+		for(k = 1; #_PREF_SCHEMA[p].items; 1) {
+			var it = _PREF_SCHEMA[p].items[k];
+			if(src && src[it.key] !== null) draft[sec][it.key] = _cloneValue(src[it.key]);
+			else draft[sec][it.key] = _cloneValue(it.def);
+		}
+	}
+
+	var frm = ..win.form(
+		text = "首选项 — 24 页配置中心";
+		right = 880;
+		bottom = 580;
+		border = "resizable";
+		parent = parentHwnd;
+		bgcolor = theme.isDark ? 0x1E1E1E : 0xF5F5F5;
+	);
+	..ditnotepad.ui.applyDarkTitleBar(frm.hwnd, theme.isDark);
+
+	var curDpi = (_apiGetDpiForWin && frm.hwnd) ? (_apiGetDpiForWin(frm.hwnd) || 96) * 1.0 : 96.0;
+	var dpiScale = curDpi / 96.0;
+	var okWa, wa = _apiSysParamsInfoW(0x0030/*SPI_GETWORKAREA*/, 0, { int l = 0; int t = 0; int r = 1920; int b = 1040 }, 0);
+	var targetW = _math.floor(880 * dpiScale);
+	var targetH = _math.floor(580 * dpiScale);
+	var wx = 80; var wy = 60;
+	if(okWa && wa.r > wa.l && wa.b > wa.t) {
+		var waW = wa.r - wa.l; var waH = wa.b - wa.t;
+		targetW = _math.min(targetW, _math.max(680, waW - 80));
+		targetH = _math.min(targetH, _math.max(460, waH - 80));
+		wx = wa.l + _math.max(0, _math.floor((waW - targetW) * 0.5));
+		wy = wa.t + _math.max(0, _math.floor((waH - targetH) * 0.5));
+	}
+
+	var _, rc0 = _apiGetClientRect(frm.hwnd, { int l = 0; int t = 0; int r = targetW; int b = targetH });
+	var physW = _math.max(1, rc0.r);
+	var physH = _math.max(1, rc0.b);
+	var dipW = _math.max(1, physW / dpiScale);
+	var dipH = _math.max(1, physH / dpiScale);
+
+	var renderer = ..ditnotepad.d2d.D2DRenderer(frm.hwnd, physW, physH);
+	if(renderer) renderer.setDpi(curDpi);
+
+	var state = {
+		pageIdx = 1;
+		navScrollY = 0;
+		bodyScrollY = 0;
+		hoverId = null;
+		openDropdown = null; // { sec, key, item, x, y, w }
+		editFocus = null;    // { sec, key, item, text }
+		statusText = "选择左侧分类直接调整参数，点击“应用并保存”实时生效";
+		hitZones = {};
+	};
+
+	var requestRedraw = function() {
+		if(frm.hwnd) _apiInvalidateRect(frm.hwnd, null, false);
+	};
+
+	var commitEditFocus = function() {
+		if(!state.editFocus) return;
+		var ef = state.editFocus;
+		if(ef.item.kind == "intlist") draft[ef.sec][ef.key] = _parseListVal(ef.text, true);
+		elseif(ef.item.kind == "strlist") draft[ef.sec][ef.key] = _parseListVal(ef.text, false);
+		else draft[ef.sec][ef.key] = ef.text;
+		state.editFocus = null;
+	};
+
+	var registerHit = function(id, kind, x, y, w, h, data) {
+		_table.push(state.hitZones, { id = id; kind = kind; x = x; y = y; w = w; h = h; data = data });
+	};
+
+	var hitTest = function(px, py) {
+		for(i = #state.hitZones; 1; -1) {
+			var z = state.hitZones[i];
+			if(px >= z.x && px <= z.x + z.w && py >= z.y && py <= z.y + z.h) return z;
+		}
+		return null;
+	};
+
+	var applyAndSave = function() {
+		commitEditFocus();
+		if(configStore && configStore.prefs) {
+			for(p = 1; #_PREF_SCHEMA; 1) {
+				var sec = _PREF_SCHEMA[p].sec;
+				if(!configStore.prefs[sec]) configStore.prefs[sec] = {};
+				for(k, v in draft[sec]) configStore.prefs[sec][k] = _cloneValue(v);
+			}
+			configStore.save();
+		}
+		// 同步对话框自身主题预览
+		var dm = draft.darkMode;
+		if(dm) {
+			var wantDark = (dm.mode != "light") && (dm.themeName != "Default (stylers.xml)") && (dm.themeName != "Solarized-light");
+			theme = wantDark ? ..ditnotepad.ui.defaultDark() : ..ditnotepad.ui.defaultLight();
+			..ditnotepad.ui.applyDarkTitleBar(frm.hwnd, theme.isDark);
+		}
+		state.statusText = "配置已保存并实时生效";
+		if(onApply) onApply(configStore);
+		requestRedraw();
+		return true;
+	};
+
+	var paintFrame = function() {
+		if(!renderer) return false;
+		state.hitZones = {};
+		if(!renderer.beginDraw()) return false;
+		renderer.clear(theme.bg);
+
+		var isEn = (draft.general && draft.general.localization == "english");
+		var navW = 188;
+		var footerH = 52;
+		var contentH = _math.max(100, dipH - footerH);
+		var cardBg = theme.isDark ? 0xFF28282B : 0xFFFFFFFF;
+		var ctrlBg = theme.isDark ? 0xFF1F1F22 : 0xFFF3F3F3;
+		var subFg = theme.gutterFg;
+
+		// 1. 左侧 24 页导航侧边栏（跟随当前语言单一语种显示，不再中英混排）
+		renderer.pushClip(0, 0, navW, contentH);
+		renderer.fillRect(0, 0, navW, contentH, theme.panelBg);
+		renderer.drawLine(navW - 1, 0, navW - 1, contentH, theme.tabBorder, 1.0);
+		renderer.drawText(isEn ? "Categories (24)" : "设置分类 (24 页)", 14, 10, navW - 24, 24, subFg, "Segoe UI", 11.5, 600, 0, 0, 2, true);
+		renderer.drawLine(12, 36, navW - 12, 36, theme.tabBorder, 1.0);
+
+		var navTop = 42;
+		var navItemH = 30;
+		var maxNavScroll = _math.max(0, #_PREF_SCHEMA * navItemH - (contentH - navTop - 8));
+		state.navScrollY = _math.max(0, _math.min(maxNavScroll, state.navScrollY));
+
+		renderer.pushClip(0, navTop, navW - 1, contentH - navTop);
+		for(i = 1; #_PREF_SCHEMA; 1) {
+			var pg = _PREF_SCHEMA[i];
+			var iy = navTop + (i - 1) * navItemH - state.navScrollY;
+			if(iy + navItemH < navTop || iy > contentH) continue;
+			var isAct = (i == state.pageIdx);
+			var isHov = (state.hoverId == ("nav_" ++ tostring(i)));
+			if(isAct) {
+				renderer.fillRoundedRect(8, iy + 2, navW - 16, navItemH - 4, 5, theme.selectionBg);
+				renderer.fillRoundedRect(8, iy + 6, 3, navItemH - 12, 1.5, theme.accent);
+			} elseif(isHov) {
+				renderer.fillRoundedRect(8, iy + 2, navW - 16, navItemH - 4, 5, theme.tabInactiveBg);
+			}
+			var label = isEn ? pg.sub : pg.title;
+			renderer.drawText(label, 18, iy, navW - 30, navItemH, isAct ? theme.fg : (theme.isDark ? 0xFFCCCCCC : 0xFF333333), "Segoe UI", 12.5, isAct ? 600 : 400, 0, 0, 2, true);
+			registerHit("nav_" ++ tostring(i), "nav", 6, iy, navW - 12, navItemH, i);
+		}
+		renderer.popClip();
+
+		// 左侧细滚动条指示
+		if(maxNavScroll > 0) {
+			var trackH = contentH - navTop - 8;
+			var thumbH = _math.max(24, trackH * ((contentH - navTop) / (#_PREF_SCHEMA * navItemH)));
+			var thumbY = navTop + 4 + (trackH - thumbH) * (state.navScrollY / maxNavScroll);
+			renderer.fillRoundedRect(navW - 5, thumbY, 3, thumbH, 1.5, theme.tabBorder);
+		}
+		renderer.popClip();
+
+		// 2. 右侧当前页表单区
+		var rx = navW;
+		var rw = _math.max(240, dipW - navW);
+		var pg = _PREF_SCHEMA[state.pageIdx];
+		renderer.pushClip(rx, 0, rw, contentH);
+
+		// 页眉标题（纯单一语言）
+		renderer.drawText(isEn ? pg.sub : pg.title, rx + 24, 14, rw - 48, 28, theme.fg, "Segoe UI", 17.5, 600, 0, 0, 2, true);
+		renderer.drawText(pg.desc, rx + 24, 42, rw - 48, 20, subFg, "Segoe UI", 12.0, 400, 0, 0, 2, true);
+		renderer.drawLine(rx + 24, 68, rx + rw - 24, 68, theme.tabBorder, 1.0);
+
+		// 表单控件卡片列表
+		var bodyTop = 78;
+		var cardH = 62;
+		var cardGap = 10;
+		var totalBodyH = #pg.items * (cardH + cardGap) + 12;
+		var maxBodyScroll = _math.max(0, totalBodyH - (contentH - bodyTop));
+		state.bodyScrollY = _math.max(0, _math.min(maxBodyScroll, state.bodyScrollY));
+
+		renderer.pushClip(rx, bodyTop, rw, contentH - bodyTop);
+		var cardX = rx + 24;
+		var cardW = _math.max(200, rw - 48);
+
+		for(k = 1; #pg.items; 1) {
+			var it = pg.items[k];
+			var cy = bodyTop + (k - 1) * (cardH + cardGap) - state.bodyScrollY;
+			if(cy + cardH < bodyTop || cy > contentH) continue;
+
+			renderer.fillRoundedRect(cardX, cy, cardW, cardH, 6, cardBg);
+			renderer.drawRoundedRect(cardX, cy, cardW, cardH, 6, theme.tabBorder, 1.0);
+
+			// 左侧标题与描述
+			var ctrlAreaW = (it.kind == "bool") ? 96 : ((it.kind == "int") ? 154 : 230);
+			var textW = _math.max(120, cardW - ctrlAreaW - 28);
+			renderer.drawText(it.label, cardX + 14, cy + 10, textW, 22, theme.fg, "Segoe UI", 13.0, 600, 0, 0, 2, true);
+			renderer.drawText(it.desc, cardX + 14, cy + 33, textW, 20, subFg, "Segoe UI", 11.5, 400, 0, 0, 2, true);
+
+			var val = draft[pg.sec][it.key];
+			var hitId = "ctrl_" ++ pg.sec ++ "_" ++ it.key;
+
+			if(it.kind == "bool") {
+				var on = val ? true : false;
+				var sw = 42; var sh = 22;
+				var sx = cardX + cardW - sw - 16;
+				var sy = cy + (cardH - sh) * 0.5;
+				renderer.drawText(isEn ? (on ? "On" : "Off") : (on ? "开" : "关"), sx - 30, sy, 26, sh, on ? theme.accent : subFg, "Segoe UI", 12.0, 600, 0, 1, 2, true);
+				if(on) {
+					renderer.fillRoundedRect(sx, sy, sw, sh, sh * 0.5, theme.accent);
+					renderer.fillCircle(sx + sw - sh * 0.5, sy + sh * 0.5, 7.5, 0xFFFFFFFF);
+				} else {
+					renderer.fillRoundedRect(sx, sy, sw, sh, sh * 0.5, ctrlBg);
+					renderer.drawRoundedRect(sx, sy, sw, sh, sh * 0.5, theme.gutterFg, 1.2);
+					renderer.fillCircle(sx + sh * 0.5, sy + sh * 0.5, 7.0, theme.gutterFg);
+				}
+				registerHit(hitId, "toggle", sx - 30, sy - 4, sw + 34, sh + 8, { sec = pg.sec; key = it.key });
+			} elseif(it.kind == "enum") {
+				var dw = 216; var dh = 30;
+				var dx = cardX + cardW - dw - 14;
+				var dy = cy + (cardH - dh) * 0.5;
+				var isOpen = (state.openDropdown && state.openDropdown.sec == pg.sec && state.openDropdown.key == it.key);
+				var isHov = (state.hoverId == hitId);
+				renderer.fillRoundedRect(dx, dy, dw, dh, 5, isHov ? theme.tabInactiveBg : ctrlBg);
+				renderer.drawRoundedRect(dx, dy, dw, dh, 5, isOpen ? theme.accent : theme.tabBorder, isOpen ? 1.5 : 1.0);
+				var optLabel = _findOptionLabel(it.options, val);
+				renderer.drawText(optLabel, dx + 10, dy, dw - 28, dh, theme.fg, "Segoe UI", 12.0, 400, 0, 0, 2, true);
+				renderer.drawText("▾", dx + dw - 22, dy, 18, dh, subFg, "Segoe UI", 12.0, 400, 0, 2, 2, true);
+				registerHit(hitId, "enum", dx, dy, dw, dh, { sec = pg.sec; key = it.key; item = it; x = dx; y = dy + dh + 2; w = dw });
+			} elseif(it.kind == "int") {
+				var boxW = 142; var bh = 30;
+				var bx = cardX + cardW - boxW - 14;
+				var by = cy + (cardH - bh) * 0.5;
+				renderer.fillRoundedRect(bx, by, boxW, bh, 5, ctrlBg);
+				renderer.drawRoundedRect(bx, by, boxW, bh, 5, theme.tabBorder, 1.0);
+				// 减号按钮
+				var mHov = (state.hoverId == (hitId ++ "_minus"));
+				if(mHov) renderer.fillRoundedRect(bx + 1, by + 1, 28, bh - 2, 4, theme.tabInactiveBg);
+				renderer.drawText("−", bx, by, 30, bh, theme.fg, "Segoe UI", 14.0, 600, 0, 2, 2, true);
+				registerHit(hitId ++ "_minus", "step", bx, by, 30, bh, { sec = pg.sec; key = it.key; item = it; delta = -(it.step || 1) });
+				// 中间数值（aardio 中 0 为 falsy，必须显式判断 !== null）
+				var showNum = (val !== null) ? val : ((it.def !== null) ? it.def : 0);
+				var disp = tostring(showNum) ++ (it.unit ? (" " ++ it.unit) : "");
+				renderer.drawText(disp, bx + 30, by, boxW - 60, bh, theme.fg, "Consolas", 12.5, 600, 0, 2, 2, true);
+				// 加号按钮
+				var pHov = (state.hoverId == (hitId ++ "_plus"));
+				if(pHov) renderer.fillRoundedRect(bx + boxW - 29, by + 1, 28, bh - 2, 4, theme.tabInactiveBg);
+				renderer.drawText("+", bx + boxW - 30, by, 30, bh, theme.fg, "Segoe UI", 14.0, 600, 0, 2, 2, true);
+				registerHit(hitId ++ "_plus", "step", bx + boxW - 30, by, 30, bh, { sec = pg.sec; key = it.key; item = it; delta = (it.step || 1) });
+			} else {
+				// str / intlist / strlist 可编辑输入框
+				var ew = 216; var eh = 30;
+				var ex = cardX + cardW - ew - 14;
+				var ey = cy + (cardH - eh) * 0.5;
+				var isFocused = (state.editFocus && state.editFocus.sec == pg.sec && state.editFocus.key == it.key);
+				var dispText = isFocused ? state.editFocus.text : ((it.kind == "intlist" || it.kind == "strlist") ? _formatListVal(val) : tostring(val || ""));
+				renderer.fillRoundedRect(ex, ey, ew, eh, 5, ctrlBg);
+				renderer.drawRoundedRect(ex, ey, ew, eh, 5, isFocused ? theme.accent : theme.tabBorder, isFocused ? 1.5 : 1.0);
+				var showStr = (#dispText > 0) ? (isFocused ? (dispText ++ "|") : dispText) : (isFocused ? "|" : "(未设置)");
+				renderer.drawText(showStr, ex + 10, ey, ew - 20, eh, (#dispText > 0 || isFocused) ? theme.fg : subFg, "Consolas", 12.0, 400, 0, 0, 2, true);
+				registerHit(hitId, "edit", ex, ey, ew, eh, { sec = pg.sec; key = it.key; item = it; text = dispText });
+			}
+		}
+		renderer.popClip();
+		renderer.popClip();
+
+		// 3. 底部固定操作栏
+		var fy = dipH - footerH;
+		renderer.fillRect(0, fy, dipW, footerH, theme.panelBg);
+		renderer.drawLine(0, fy, dipW, fy, theme.tabBorder, 1.0);
+		renderer.drawText(state.statusText, 18, fy, _math.max(120, dipW - 380), footerH, subFg, "Segoe UI", 11.5, 400, 0, 0, 2, true);
+
+		var btnY = fy + 11; var btnH = 30;
+		var closeX = dipW - 92;
+		var saveX = closeX - 114;
+		var resetX = saveX - 120;
+
+		// 恢复本页默认
+		renderer.fillRoundedRect(resetX, btnY, 110, btnH, 5, (state.hoverId == "btn_reset") ? theme.tabInactiveBg : ctrlBg);
+		renderer.drawRoundedRect(resetX, btnY, 110, btnH, 5, theme.tabBorder, 1.0);
+		renderer.drawText(isEn ? "Reset Page" : "恢复本页默认", resetX, btnY, 110, btnH, theme.fg, "Segoe UI", 12.0, 400, 0, 2, 2, true);
+		registerHit("btn_reset", "btn_reset", resetX, btnY, 110, btnH, 1);
+
+		// 应用并保存（主题强调主按钮）
+		renderer.fillRoundedRect(saveX, btnY, 104, btnH, 5, theme.accent);
+		renderer.drawText(isEn ? "Apply & Save" : "应用并保存", saveX, btnY, 104, btnH, 0xFFFFFFFF, "Segoe UI", 12.0, 600, 0, 2, 2, true);
+		registerHit("btn_save", "btn_save", saveX, btnY, 104, btnH, 1);
+
+		// 关闭
+		renderer.fillRoundedRect(closeX, btnY, 76, btnH, 5, (state.hoverId == "btn_close") ? theme.tabInactiveBg : ctrlBg);
+		renderer.drawRoundedRect(closeX, btnY, 76, btnH, 5, theme.tabBorder, 1.0);
+		renderer.drawText(isEn ? "Close" : "关闭", closeX, btnY, 76, btnH, theme.fg, "Segoe UI", 12.0, 400, 0, 2, 2, true);
+		registerHit("btn_close", "btn_close", closeX, btnY, 76, btnH, 1);
+
+		// 4. 展开的枚举下拉浮层（最顶层绘制，永不被卡片遮挡）
+		if(state.openDropdown) {
+			var dd = state.openDropdown;
+			var opts = dd.item.options || {};
+			var oH = 28;
+			var popH = #opts * oH + 8;
+			var py = dd.y;
+			if(py + popH > dipH - 8) py = _math.max(8, dd.y - 32 - popH);
+			renderer.fillRoundedRect(dd.x + 3, py + 4, dd.w, popH, 6, 0x55000000);
+			renderer.fillRoundedRect(dd.x, py, dd.w, popH, 6, theme.panelBg);
+			renderer.drawRoundedRect(dd.x, py, dd.w, popH, 6, theme.accent, 1.0);
+			registerHit("dd_bg", "dd_bg", dd.x, py, dd.w, popH, 1);
+			for(oi = 1; #opts; 1) {
+				var oy = py + 4 + (oi - 1) * oH;
+				var isCur = (draft[dd.sec][dd.key] == opts[oi].v);
+				var isHov = (state.hoverId == ("dd_opt_" ++ tostring(oi)));
+				if(isHov) renderer.fillRoundedRect(dd.x + 4, oy + 1, dd.w - 8, oH - 2, 4, theme.selectionBg);
+				elseif(isCur) renderer.fillRoundedRect(dd.x + 4, oy + 1, dd.w - 8, oH - 2, 4, theme.tabInactiveBg);
+				renderer.drawText((isCur ? "✓ " : "   ") ++ opts[oi].t, dd.x + 10, oy, dd.w - 20, oH, theme.fg, "Segoe UI", 12.0, isCur ? 600 : 400, 0, 0, 2, true);
+				registerHit("dd_opt_" ++ tostring(oi), "dd_opt", dd.x + 2, oy, dd.w - 4, oH, { sec = dd.sec; key = dd.key; val = opts[oi].v });
+			}
+		}
+
+		return renderer.endDraw();
+	};
+
+	var ps = _raw.buffer(72);
+	frm.wndproc = function(hwnd, msg, wParam, lParam) {
+		if(msg == 0x0014/*WM_ERASEBKGND*/) return 1;
+		if(msg == 0x000F/*WM_PAINT*/) {
+			_apiBeginPaint(hwnd, ps);
+			paintFrame();
+			_apiEndPaint(hwnd, ps);
+			return 0;
+		}
+		if(msg == 0x0005/*WM_SIZE*/) {
+			var nw = lParam & 0xFFFF; var nh = (lParam >> 16) & 0xFFFF;
+			if(nw > 0 && nh > 0 && renderer) {
+				physW = nw; physH = nh;
+				dipW = _math.max(1, physW / dpiScale);
+				dipH = _math.max(1, physH / dpiScale);
+				renderer.resize(physW, physH);
+				requestRedraw();
+			}
+			return 0;
+		}
+		if(msg == 0x0200/*WM_MOUSEMOVE*/) {
+			var mx = _signedLo16(lParam) / dpiScale;
+			var my = _signedHi16(lParam) / dpiScale;
+			var z = hitTest(mx, my);
+			var nid = z ? z.id : null;
+			if(nid != state.hoverId) {
+				state.hoverId = nid;
+				requestRedraw();
+			}
+			return 0;
+		}
+		if(msg == 0x0201/*WM_LBUTTONDOWN*/) {
+			var mx = _signedLo16(lParam) / dpiScale;
+			var my = _signedHi16(lParam) / dpiScale;
+			var z = hitTest(mx, my);
+			if(state.openDropdown) {
+				if(z && z.kind == "dd_opt") {
+					draft[z.data.sec][z.data.key] = z.data.val;
+					state.openDropdown = null;
+					state.statusText = "已修改（点击“应用并保存”持久化）";
+					requestRedraw();
+					return 0;
+				}
+				state.openDropdown = null;
+				requestRedraw();
+				if(!z || z.kind == "dd_bg") return 0;
+			}
+			if(!z || z.kind != "edit") commitEditFocus();
+			if(!z) { requestRedraw(); return 0; }
+
+			if(z.kind == "nav") {
+				state.pageIdx = z.data;
+				state.bodyScrollY = 0;
+				state.openDropdown = null;
+			} elseif(z.kind == "toggle") {
+				draft[z.data.sec][z.data.key] = !draft[z.data.sec][z.data.key];
+				state.statusText = "已切换开关（点击“应用并保存”持久化）";
+			} elseif(z.kind == "enum") {
+				state.openDropdown = z.data;
+			} elseif(z.kind == "step") {
+				var it = z.data.item;
+				var rawCur = ..tonumber(draft[z.data.sec][z.data.key]);
+				var defVal = (it.def !== null) ? it.def : 0;
+				var cur = (rawCur !== null) ? rawCur : defVal;
+				var minVal = (it.min !== null) ? it.min : 0;
+				var maxVal = (it.max !== null) ? it.max : 99999;
+				var nxt = _math.max(minVal, _math.min(maxVal, cur + z.data.delta));
+				draft[z.data.sec][z.data.key] = nxt;
+				state.statusText = "已调整数值为 " ++ tostring(nxt);
+			} elseif(z.kind == "edit") {
+				state.editFocus = { sec = z.data.sec; key = z.data.key; item = z.data.item; text = z.data.text || "" };
+			} elseif(z.kind == "btn_reset") {
+				var pg = _PREF_SCHEMA[state.pageIdx];
+				for(k = 1; #pg.items; 1) {
+					var it = pg.items[k];
+					draft[pg.sec][it.key] = _cloneValue(it.def);
+				}
+				state.statusText = "已恢复「" ++ pg.title ++ "」默认设置";
+			} elseif(z.kind == "btn_save") {
+				applyAndSave();
+			} elseif(z.kind == "btn_close") {
+				frm.close();
+				return 0;
+			}
+			requestRedraw();
+			return 0;
+		}
+		if(msg == 0x020A/*WM_MOUSEWHEEL*/) {
+			var delta = _signedHi16(wParam);
+			var step = (delta > 0) ? -42 : 42;
+			if(state.hoverId && _string.startWith(state.hoverId, "nav_")) state.navScrollY += step;
+			else state.bodyScrollY += step;
+			requestRedraw();
+			return 0;
+		}
+		if(msg == 0x0100/*WM_KEYDOWN*/) {
+			if(wParam == 0x1B/*ESC*/) {
+				if(state.openDropdown) { state.openDropdown = null; requestRedraw(); return 0; }
+				if(state.editFocus) { state.editFocus = null; requestRedraw(); return 0; }
+				frm.close();
+				return 0;
+			}
+			if(state.editFocus) {
+				var ctrl = ((_apiGetKeyState(0x11) & 0x8000) != 0);
+				if(ctrl && wParam == 'V'# && ..ditnotepad.ui.getClipboardText) {
+					var clip = ..ditnotepad.ui.getClipboardText(hwnd) || "";
+					clip = _string.replace(clip, '[\r\n]+', " ");
+					state.editFocus.text = state.editFocus.text ++ clip;
+					requestRedraw(); return 0;
+				}
+				if(wParam == 0x0D/*ENTER*/) { commitEditFocus(); requestRedraw(); return 0; }
+				if(wParam == 0x08/*BACK*/ && #state.editFocus.text > 0) {
+					var t = state.editFocus.text;
+					var i = #t;
+					while(i > 1 && (t[i] & 0xC0) == 0x80) i -= 1;
+					state.editFocus.text = (i > 1) ? _string.slice(t, 1, i - 1) : "";
+					requestRedraw();
+					return 0;
+				}
+			}
+		}
+		if(msg == 0x0102/*WM_CHAR*/ && state.editFocus) {
+			if(wParam >= 0xD800 && wParam <= 0xDBFF) { state.hiSurrogate = wParam; return 0; }
+			var ch = null;
+			if(wParam >= 0xDC00 && wParam <= 0xDFFF && state.hiSurrogate !== null) {
+				var hi = state.hiSurrogate;
+				state.hiSurrogate = null;
+				ch = _string.fromUtf16(_string.pack(hi & 0xFF, (hi >> 8) & 0xFF, wParam & 0xFF, (wParam >> 8) & 0xFF));
+			} elseif(wParam >= 32 && wParam != 0x7F) {
+				state.hiSurrogate = null;
+				ch = _string.fromUtf16(_string.pack(wParam & 0xFF, (wParam >> 8) & 0xFF));
+			} else {
+				state.hiSurrogate = null;
+			}
+			if(ch) {
+				state.editFocus.text = state.editFocus.text ++ ch;
+				requestRedraw();
+			}
+			return 0;
+		}
+		if(msg == 0x0010/*WM_CLOSE*/) {
+			if(renderer) { renderer.release(); renderer = null; }
+		}
+	};
+
+	// 包装 show()：确保在高 DPI 下按工作区锁定清晰尺寸并立即绘制首帧
+	var origShow = frm.show;
+	frm.show = function(flag) {
+		call(origShow, owner || frm, flag);
+		_apiSetWindowPos(frm.hwnd, 0, wx, wy, targetW, targetH, 0x0004/*SWP_NOZORDER*/);
+		var _, prc = _apiGetClientRect(frm.hwnd, { int l = 0; int t = 0; int r = targetW; int b = targetH });
+		physW = _math.max(1, prc.r); physH = _math.max(1, prc.b);
+		dipW = _math.max(1, physW / dpiScale); dipH = _math.max(1, physH / dpiScale);
+		if(renderer) renderer.resize(physW, physH);
+		paintFrame();
+	};
+
+	// 暴露辅助方法便于交互脚本与自动化测试验证
+	frm.selectPage = function(idx) {
+		if(idx >= 1 && idx <= #_PREF_SCHEMA) {
+			state.pageIdx = idx;
+			state.bodyScrollY = 0;
+			state.openDropdown = null;
+			var navItemH = 30;
+			var visH = _math.max(120, dipH - 52 - 42);
+			var targetY = (idx - 1) * navItemH;
+			if(targetY < state.navScrollY) state.navScrollY = targetY;
+			elseif(targetY + navItemH > state.navScrollY + visH) state.navScrollY = targetY + navItemH - visH + 8;
+			paintFrame();
+			return true;
+		}
+		return false;
+	};
+	frm.openEnumDropdown = function(key) {
+		if(#state.hitZones == 0) paintFrame();
+		var pg = _PREF_SCHEMA[state.pageIdx];
+		var targetId = "ctrl_" ++ pg.sec ++ "_" ++ key;
+		for(i = 1; #state.hitZones; 1) {
+			if(state.hitZones[i].id == targetId) {
+				state.openDropdown = state.hitZones[i].data;
+				return true;
+			}
+		}
+		return false;
+	};
+	frm.applyAndSave = applyAndSave;
+	frm.paintNow = paintFrame;
+	frm.paintTo = function(customR, wDip, hDip) {
+		var oldR = renderer; var oldW = dipW; var oldH = dipH;
+		renderer = customR; dipW = wDip; dipH = hDip;
+		var ok = paintFrame();
+		renderer = oldR; dipW = oldW; dipH = oldH;
+		return ok;
+	};
+	frm.draft = draft;
+	return frm;
+};

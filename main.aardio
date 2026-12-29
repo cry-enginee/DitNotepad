@@ -1,0 +1,536 @@
+// main.aardio
+// DitNotepad 桌面主程序（Win x64 + Win x86 双架构，Per-Monitor DPI V2 + Direct2D/DirectWrite + 原生菜单/工具栏 + P5 宏与多语言插件）
+
+import win.ui;
+import ditnotepad.d2d.d2d1;
+import ditnotepad.d2d.com_vtable;
+import ditnotepad.ui.workspace_model;
+import ditnotepad.ui.docking_panels;
+import ditnotepad.ui.native_dialogs;
+import ditnotepad.ui.desktop_shell;
+import ditnotepad.lang.lexer_engine;
+import ditnotepad.lang.code_intelligence;
+import ditnotepad.persistence.session_config;
+import ditnotepad.automation.macro_run;
+import ditnotepad.plugins.plugin_host;
+import ditnotepad.search.search_service;
+import ditnotepad.ops.text_ops;
+
+var _raw = ..raw;
+var _u32 = _raw.loadDll("user32.dll");
+var _s32 = _raw.loadDll("shell32.dll");
+var _imm = _raw.loadDll("imm32.dll");
+
+var _apiBeginPaint      = _u32.api("BeginPaint", "addr(addr hwnd, pointer ps)");
+var _apiEndPaint        = _u32.api("EndPaint", "bool(addr hwnd, pointer ps)");
+var _apiInvalidateRect  = _u32.api("InvalidateRect", "bool(addr hwnd, pointer rc, bool erase)");
+var _apiGetClientRect   = _u32.api("GetClientRect", "bool(addr hwnd, struct& rc)");
+var _apiGetKeyState     = _u32.api("GetKeyState", "word(int vk)");
+var _apiSetWindowPos    = _u32.api("SetWindowPos", "bool(addr hwnd, addr after, int x, int y, int cx, int cy, INT flags)");
+var _apiSysParamsInfoW  = _u32.api("SystemParametersInfoW", "bool(INT act, INT param, struct& rc, INT winIni)");
+var _apiSetTimer        = _u32.api("SetTimer", "addr(addr hwnd, addr id, INT ms, pointer fn)");
+var _apiKillTimer       = _u32.api("KillTimer", "bool(addr hwnd, addr id)");
+var _apiSetCapture      = _u32.api("SetCapture", "addr(addr hwnd)");
+var _apiReleaseCapture  = _u32.api("ReleaseCapture", "bool()");
+var _apiDragAcceptFiles = _s32.api("DragAcceptFiles", "void(addr hwnd, bool accept)");
+var _apiDragQueryFileW  = _s32.api("DragQueryFileW", "INT(addr hDrop, INT idx, pointer buf, INT cch)");
+var _apiDragFinish      = _s32.api("DragFinish", "void(addr hDrop)");
+var _apiImmGetContext   = _imm.api("ImmGetContext", "addr(addr hwnd)");
+var _apiImmSetCompWin   = _imm.api("ImmSetCompositionWindow", "bool(addr himc, struct cf)");
+var _apiImmReleaseCtx   = _imm.api("ImmReleaseContext", "bool(addr hwnd, addr himc)");
+
+// Per-Monitor DPI V2 感知初始化
+var _apiGetDpiForWindow = null;
+try {
+	var apiDpiCtx = _u32.api("SetProcessDpiAwarenessContext", "bool(addr ctx)");
+	if(apiDpiCtx) apiDpiCtx(-4/*DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2*/);
+	_apiGetDpiForWindow = _u32.api("GetDpiForWindow", "INT(addr hwnd)");
+} catch(e) {}
+
+// 解析命令行参数
+var isHeadlessVerify = false;
+var cliFiles = {};
+if(_ARGV) {
+	for(i = 1; #_ARGV; 1) {
+		var a = _ARGV[i];
+		if(a == "--headless-verify") isHeadlessVerify = true;
+		elseif(a && !string.startWith(a, "-") && io.exist(a)) table.push(cliFiles, a);
+	}
+}
+
+var exeDir = io._exepath ? (io.splitpath(io._exepath).dir || ".") : ".";
+var configDir = io.joinpath(exeDir, "config");
+var configStore = ditnotepad.persistence.ConfigStore(configDir);
+configStore.load();
+
+var sessionMgr = ditnotepad.persistence.SessionManager(configDir);
+var monitor = ditnotepad.persistence.TailFileMonitor();
+var workspace = ditnotepad.ui.WorkspaceModel({
+	largeFileThreshold = (configStore.prefs.performance.largeFileThresholdMB || 200) * 1024 * 1024;
+});
+var docking = ditnotepad.ui.DockingManager();
+var lexer = ditnotepad.lang.LexerEngine();
+var macroEngine = ditnotepad.automation.MacroEngine(io.joinpath(configDir, "macros.json"));
+macroEngine.loadFromFile();
+var pluginMgr = ditnotepad.plugins.PluginManager(workspace, docking, configStore);
+
+// 加载主题、语言表与原生多语言插件（先保留现代默认深色主题，再附加 Notepad++ 22 套可选主题）
+var modernDark = ditnotepad.ui.defaultDark();
+modernDark.name = "ModernDark";
+workspace.themeManager.themes["ModernDark"] = modernDark;
+table.insert(workspace.themeManager.themeNames, "ModernDark", 1);
+
+var themeDirs = { io.joinpath(exeDir, "assets/themes"); io.fullpath("assets/themes"); io.fullpath("compare/notepad-plus-plus/PowerEditor/installer/themes") };
+for(i = 1; #themeDirs; 1) {
+	if(io.exist(themeDirs[i])) workspace.themeManager.loadThemesFromDir(themeDirs[i]);
+}
+var savedTheme = configStore.prefs.darkMode.themeName;
+if(!savedTheme || savedTheme == "DarkModeDefault") savedTheme = "ModernDark";
+workspace.themeManager.setTheme(savedTheme);
+if(configStore.dockLayout) docking.importLayout(configStore.dockLayout);
+
+var pluginDirs = { io.joinpath(exeDir, "plugins"); io.fullpath("plugins") };
+for(i = 1; #pluginDirs; 1) {
+	if(io.exist(pluginDirs[i])) pluginMgr.scanPluginsDir(pluginDirs[i]);
+}
+
+// 恢复会话或打开命令行文件
+var openedCount = 0;
+for(i = 1; #cliFiles; 1) {
+	if(workspace.openFile(cliFiles[i])) openedCount += 1;
+}
+if(openedCount == 0 && !isHeadlessVerify) openedCount = sessionMgr.restoreSnapshot(workspace);
+if(openedCount == 0) {
+	workspace.newDocument('// 欢迎使用 DitNotepad (DIT + Direct2D/DirectWrite + PCRE2 JIT)\r\n// 顶栏提供完整菜单与工具栏按钮；支持 Per-Monitor DPI V2 自动清晰缩放。\r\nfunction main() {\r\n    io.print("Hello DitNotepad!");\r\n}\r\n', {
+		lang = "aardio";
+	});
+}
+
+// 顶层 Win32 主窗体 + DWM 暗色标题栏（采用 D2D 主题一体菜单栏，彻底消除刺眼白条）
+var mainForm = win.form(
+	text = "DitNotepad — Direct2D GPU Text Editor";
+	right = 1120;
+	bottom = 720;
+	border = "resizable";
+	bgcolor = 0x1E1E1E;
+);
+ditnotepad.ui.applyDarkTitleBar(mainForm.hwnd, workspace.themeManager.getTheme().isDark);
+_apiDragAcceptFiles(mainForm.hwnd, true);
+
+// 实时获取窗口真实 DPI，并按当前显示器可用工作区智能居中缩放（彻底杜绝 150%/175% DPI 下窗口撑出屏幕）
+var curDpi = 96.0;
+if(_apiGetDpiForWindow) {
+	var d = _apiGetDpiForWindow(mainForm.hwnd);
+	if(d && d >= 72) curDpi = d * 1.0;
+}
+var dpiScale = curDpi / 96.0;
+var okWa, wa = _apiSysParamsInfoW(0x0030/*SPI_GETWORKAREA*/, 0, { int l = 0; int t = 0; int r = 1920; int b = 1040 }, 0);
+var targetPhysW = math.floor(1160 * dpiScale);
+var targetPhysH = math.floor(740 * dpiScale);
+var winX = 40;
+var winY = 24;
+if(okWa && wa.r > wa.l && wa.b > wa.t) {
+	var waW = wa.r - wa.l;
+	var waH = wa.b - wa.t;
+	targetPhysW = math.min(targetPhysW, math.max(760, waW - 40));
+	targetPhysH = math.min(targetPhysH, math.max(520, waH - 40));
+	winX = wa.l + math.max(0, math.floor((waW - targetPhysW) * 0.5));
+	winY = wa.t + math.max(0, math.floor((waH - targetPhysH) * 0.5));
+}
+_apiSetWindowPos(mainForm.hwnd, 0, winX, winY, targetPhysW, targetPhysH, 0x0004/*SWP_NOZORDER*/);
+
+var _, initRc = _apiGetClientRect(mainForm.hwnd, { int l = 0; int t = 0; int r = targetPhysW; int b = targetPhysH });
+var physW = math.max(1, initRc.r);
+var physH = math.max(1, initRc.b);
+var dipW = math.max(1, physW / dpiScale);
+var dipH = math.max(1, physH / dpiScale);
+
+var renderer, rErr = ditnotepad.d2d.D2DRenderer(mainForm.hwnd, physW, physH);
+if(!renderer) error("Failed to initialize Direct2D: " ++ tostring(rErr));
+renderer.setDpi(curDpi);
+
+var requestRedraw = function() {
+	_apiInvalidateRect(mainForm.hwnd, null, false);
+};
+
+var shell = ditnotepad.ui.DesktopShell({
+	hwnd = mainForm.hwnd;
+	dpiScale = dpiScale;
+	workspace = workspace;
+	docking = docking;
+	lexer = lexer;
+	configStore = configStore;
+	sessionMgr = sessionMgr;
+	macroEngine = macroEngine;
+	pluginMgr = pluginMgr;
+	onRedraw = requestRedraw;
+});
+shell.applyPrefsToWorkspace();
+
+var tokenizeCb = function(row, lineText, langName, doc) {
+	return lexer.tokenizeLine(row, lineText, langName, doc);
+};
+
+var updateImePosition = function() {
+	var av = workspace.getActiveView();
+	if(!av) return;
+	var himc = _apiImmGetContext(mainForm.hwnd);
+	if(!himc) return;
+	var cxDip, cyBottomDip = av.getCaretScreenPos();
+	var px = math.floor((cxDip * dpiScale) + 0.5);
+	var py = math.floor(((cyBottomDip - av.lastLineH) * dpiScale) + 0.5);
+	_apiImmSetCompWin(himc, { INT dwStyle = 0x0002/*CFS_POINT*/; int x = px; int y = py; int l = 0; int t = 0; int r = 0; int b = 0 });
+	_apiImmReleaseCtx(mainForm.hwnd, himc);
+};
+
+// 打包后独立 EXE 自动化自检模式
+if(isHeadlessVerify) {
+	var okPaint = shell.paintFrame(renderer, dipW, dipH, tokenizeCb);
+	var pcreOk = ditnotepad.search.isPcre2Available();
+	docking.release();
+	renderer.release();
+	mainForm.close();
+	if(!okPaint) error("headless-verify paint failed");
+	io.print("[PASS] DitNotepad headless-verify (" ++ (ditnotepad.d2d.com_vtable.is64 ? "x64" : "x86") ++ ") dpi=" ++ tostring(curDpi) ++ " pcre2=" ++ tostring(pcreOk));
+	return;
+}
+
+var paintStruct = _raw.buffer(72);
+var pendingHighSurrogate = null;
+var draggingEditor = false;
+var dragAltColStart = null;
+var draggingDocMap = false;
+var draggingDockSide = null;
+
+var signedLo16 = function(v) { var x = v & 0xFFFF; return (x >= 0x8000) ? (x - 0x10000) : x; };
+var signedHi16 = function(v) { var x = (v >> 16) & 0xFFFF; return (x >= 0x8000) ? (x - 0x10000) : x; };
+
+// 启动 7s 周期快照自动恢复定时器 (ID=101) 与 500ms tail-f 监控定时器 (ID=102)
+_apiSetTimer(mainForm.hwnd, 101, configStore.prefs.backup.snapshotIntervalMs || 7000, null);
+_apiSetTimer(mainForm.hwnd, 102, 500, null);
+
+mainForm.wndproc = function(hwnd, msg, wParam, lParam) {
+	if(msg == 0x0014/*WM_ERASEBKGND*/) return 1;
+	if(msg == 0x000F/*WM_PAINT*/) {
+		_apiBeginPaint(hwnd, paintStruct);
+		var okDraw = shell.paintFrame(renderer, dipW, dipH, tokenizeCb);
+		_apiEndPaint(hwnd, paintStruct);
+		if(!okDraw) requestRedraw();
+		return 0;
+	}
+	if(msg == 0x0005/*WM_SIZE*/) {
+		var nw = lParam & 0xFFFF;
+		var nh = (lParam >> 16) & 0xFFFF;
+		if(nw > 0 && nh > 0) {
+			physW = nw; physH = nh;
+			dipW = math.max(1, physW / dpiScale);
+			dipH = math.max(1, physH / dpiScale);
+			renderer.resize(physW, physH);
+			requestRedraw();
+		}
+		return 0;
+	}
+	if(msg == 0x02E0/*WM_DPICHANGED*/) {
+		var newDpi = (wParam & 0xFFFF) * 1.0;
+		if(newDpi >= 72.0) {
+			curDpi = newDpi;
+			dpiScale = curDpi / 96.0;
+			shell.dpiScale = dpiScale;
+			renderer.setDpi(curDpi);
+			if(renderer.dwrite && renderer.dwrite.clearLineCache) renderer.dwrite.clearLineCache();
+			if(lParam) {
+				var sug = _raw.convert(..topointer(lParam), { int l; int t; int r; int b });
+				_apiSetWindowPos(hwnd, 0, sug.l, sug.t, sug.r - sug.l, sug.b - sug.t, 0x0004/*SWP_NOZORDER*/ | 0x0010/*SWP_NOACTIVATE*/);
+			}
+			var _, nrc = _apiGetClientRect(hwnd, { int l = 0; int t = 0; int r = 1; int b = 1 });
+			physW = math.max(1, nrc.r); physH = math.max(1, nrc.b);
+			dipW = math.max(1, physW / dpiScale);
+			dipH = math.max(1, physH / dpiScale);
+			renderer.resize(physW, physH);
+			requestRedraw();
+		}
+		return 0;
+	}
+	if(msg == 0x0111/*WM_COMMAND*/) {
+		var cmdId = wParam & 0xFFFF;
+		if(cmdId == ditnotepad.ui.CMD.FILE_EXIT) { mainForm.close(); return 0; }
+		if(cmdId >= 1000) { shell.executeCommand(cmdId); return 0; }
+	}
+	if(msg == 0x0113/*WM_TIMER*/) {
+		if(wParam == 101 && configStore.prefs.backup.snapshotEnabled) {
+			sessionMgr.saveSnapshot(workspace);
+		} elseif(wParam == 102) {
+			if(monitor.poll() > 0) requestRedraw();
+		}
+		return 0;
+	}
+	if(msg == 0x0201/*WM_LBUTTONDOWN*/ || msg == 0x0203/*WM_LBUTTONDBLCLK*/) {
+		var mx = signedLo16(lParam) / dpiScale;
+		var my = signedHi16(lParam) / dpiScale;
+		var ctrl  = ((_apiGetKeyState(0x11) & 0x8000) != 0);
+		var shift = ((_apiGetKeyState(0x10) & 0x8000) != 0);
+		var alt   = ((_apiGetKeyState(0x12) & 0x8000) != 0);
+		var hadOpenMenu = shell.hasOpenPopup();
+		var z = shell.hitTestZone(mx, my);
+		if(!hadOpenMenu && z && z.kind == "editor" && msg == 0x0201) {
+			draggingEditor = true;
+			_apiSetCapture(hwnd);
+			if(alt) {
+				var av = workspace.getActiveView();
+				var r0, c0 = av.hitTest(mx, my);
+				dragAltColStart = { line = r0; col = c0 };
+			} else dragAltColStart = null;
+		} elseif(!hadOpenMenu && z && z.kind == "docmap") {
+			draggingDocMap = true;
+			_apiSetCapture(hwnd);
+		} elseif(!hadOpenMenu && z && z.kind == "dock_split") {
+			draggingDockSide = z.data;
+			_apiSetCapture(hwnd);
+			return 0;
+		}
+		if(shell.handleLeftDown(mx, my, ctrl, shift, alt, msg == 0x0203)) {
+			updateImePosition();
+			requestRedraw();
+		}
+		return 0;
+	}
+	if(msg == 0x0200/*WM_MOUSEMOVE*/) {
+		var mx = signedLo16(lParam) / dpiScale;
+		var my = signedHi16(lParam) / dpiScale;
+		if(draggingEditor) {
+			var av = workspace.getActiveView();
+			var r, c0, off = av.hitTest(mx, my);
+			if(dragAltColStart) av.setColumnSelection(dragAltColStart.line, dragAltColStart.col, r, c0);
+			else av.setCursor(off, true);
+			requestRedraw();
+			return 0;
+		}
+		if(draggingDockSide) {
+			if(draggingDockSide == "left") docking.dockSizes.left = math.max(140, math.min(math.floor(dipW * 0.45), math.floor(mx)));
+			elseif(draggingDockSide == "right") {
+				var rVis = docking.getVisiblePanelsOnSide("right");
+				if(#rVis > 0 && rVis[1].id == "markdown_preview") {
+					docking.dockSizes.mdRight = math.max(240, math.min(math.floor(dipW * 0.65), math.floor(dipW - mx)));
+				} else {
+					docking.dockSizes.right = math.max(140, math.min(math.floor(dipW * 0.45), math.floor(dipW - mx)));
+				}
+			}
+			elseif(draggingDockSide == "bottom") docking.dockSizes.bottom = math.max(100, math.min(math.floor(dipH * 0.45), math.floor(dipH - shell.statusBarH - my)));
+			requestRedraw();
+			return 0;
+		}
+		if(draggingDocMap) {
+			var z = shell.hitTestZone(mx, my);
+			if(z && z.kind == "docmap") {
+				var av = workspace.getActiveView();
+				av.scrollLine = docking.docMap.hitTestLine(my, z.data.y, z.data.h, av.doc.lineCount());
+				requestRedraw();
+			}
+			return 0;
+		}
+		if(shell.handleMouseMove(mx, my)) {
+			requestRedraw();
+		}
+		return 0;
+	}
+	if(msg == 0x0202/*WM_LBUTTONUP*/) {
+		if(draggingEditor || draggingDocMap || draggingDockSide) {
+			draggingEditor = false;
+			draggingDocMap = false;
+			draggingDockSide = null;
+			dragAltColStart = null;
+			_apiReleaseCapture();
+		}
+		return 0;
+	}
+	if(msg == 0x0204/*WM_RBUTTONDOWN*/) {
+		var mx = signedLo16(lParam) / dpiScale;
+		var my = signedHi16(lParam) / dpiScale;
+		if(shell.openContextMenu(mx, my)) requestRedraw();
+		elseif(shell.closeMenus()) requestRedraw();
+		return 0;
+	}
+	if(msg == 0x0008/*WM_KILLFOCUS*/) {
+		if(shell.closeMenus()) requestRedraw();
+		return 0;
+	}
+	if(msg == 0x0207/*WM_MBUTTONDOWN*/) {
+		var mx = signedLo16(lParam) / dpiScale;
+		var my = signedHi16(lParam) / dpiScale;
+		var z = shell.hitTestZone(mx, my);
+		if(z && z.kind == "tab_select") {
+			var tabs = (z.data.view == "sub") ? workspace.subTabs : workspace.mainTabs;
+			if(!tabs[z.data.idx] || !tabs[z.data.idx].pinned) {
+				workspace.closeTab(z.data.view, z.data.idx);
+				if(#workspace.mainTabs == 0) workspace.newDocument("");
+				requestRedraw();
+			}
+		}
+		return 0;
+	}
+	if(msg == 0x020A/*WM_MOUSEWHEEL*/) {
+		var delta = signedHi16(wParam);
+		var ctrl = ((_apiGetKeyState(0x11) & 0x8000) != 0);
+		if(shell.hoverId == "md_preview_area" && docking.mdPreview) {
+			docking.mdPreview.scrollBy(delta > 0 ? -48 : 48);
+		} elseif(ctrl) {
+			workspace.applyZoom(delta > 0 ? 1 : -1);
+		} else {
+			workspace.scrollActiveView(delta > 0 ? -3 : 3, 0);
+		}
+		requestRedraw();
+		return 0;
+	}
+	if(msg == 0x010F/*WM_IME_COMPOSITION*/) {
+		updateImePosition();
+	}
+	if(msg == 0x0104/*WM_SYSKEYDOWN*/) {
+		var vk = wParam;
+		var alt = ((_apiGetKeyState(0x12) & 0x8000) != 0);
+		var ctrl = ((_apiGetKeyState(0x11) & 0x8000) != 0);
+		var CMD = ditnotepad.ui.CMD;
+		if(alt && !ctrl && vk == 'C'#) { shell.executeCommand(CMD.EDIT_COL_EDITOR); return 0; }
+		if(ctrl && alt && vk == 'I'#) { shell.executeCommand(CMD.SEARCH_INC_BAR); return 0; }
+	}
+	if(msg == 0x0100/*WM_KEYDOWN*/) {
+		var vk = wParam;
+		if(shell.handleMenuKey(vk)) { requestRedraw(); return 0; }
+		var ctrl  = ((_apiGetKeyState(0x11) & 0x8000) != 0);
+		var shift = ((_apiGetKeyState(0x10) & 0x8000) != 0);
+		var alt   = ((_apiGetKeyState(0x12) & 0x8000) != 0);
+		var av = workspace.getActiveView();
+		var CMD = ditnotepad.ui.CMD;
+
+		// 增量搜索底栏打开时优先响应 ESC/Enter/Backspace/Ctrl+V
+		if(shell.incSearch.visible) {
+			if(vk == 0x1B/*ESC*/) { shell.incSearch.visible = false; if(av) av.smartMatches = {}; requestRedraw(); return 0; }
+			if(vk == 0x0D/*ENTER*/) { shell.updateIncrementalSearch(shift ? -1 : 1); requestRedraw(); return 0; }
+			if(ctrl && vk == 'V'# && ditnotepad.ui.getClipboardText) {
+				var clip = string.replace(ditnotepad.ui.getClipboardText(hwnd) || "", '[\r\n]+', "");
+				if(#clip > 0) {
+					shell.incSearch.query = shell.incSearch.query ++ clip;
+					shell.updateIncrementalSearch(0);
+					requestRedraw();
+				}
+				return 0;
+			}
+			if(vk == 0x08/*BACK*/ && #shell.incSearch.query > 0) {
+				var q = shell.incSearch.query;
+				var i = #q; while(i > 1 && (q[i] & 0xC0) == 0x80) i -= 1;
+				shell.incSearch.query = (i > 1) ? string.slice(q, 1, i - 1) : "";
+				shell.updateIncrementalSearch(0); requestRedraw(); return 0;
+			}
+		}
+
+		if(ctrl && shift && vk == 'F'#) { shell.executeCommand(CMD.SEARCH_FIND_IN_FILES); return 0; }
+		if(ctrl && alt && vk == 'I'#) { shell.executeCommand(CMD.SEARCH_INC_BAR); return 0; }
+		if(alt && !ctrl && vk == 'C'#) { shell.executeCommand(CMD.EDIT_COL_EDITOR); return 0; }
+		if(ctrl && vk == 'P'#) { shell.executeCommand(CMD.FILE_PRINT); return 0; }
+		if(ctrl && vk == 'N'#) { shell.executeCommand(CMD.FILE_NEW); return 0; }
+		if(ctrl && vk == 'O'#) { shell.executeCommand(CMD.FILE_OPEN); return 0; }
+		if(ctrl && shift && vk == 'S'#) { shell.executeCommand(CMD.FILE_SAVEALL); return 0; }
+		if(ctrl && vk == 'S'#) { shell.executeCommand(CMD.FILE_SAVE); return 0; }
+		if(ctrl && vk == 'W'#) { shell.executeCommand(CMD.FILE_CLOSE); return 0; }
+		if(ctrl && shift && vk == 'M'#) { shell.executeCommand(CMD.VIEW_PANEL_MDPREVIEW); return 0; }
+		if(ctrl && shift && vk == 'T'#) { shell.executeCommand(CMD.FILE_RESTORE_CLOSED); return 0; }
+		if(ctrl && shift && vk == 'Z'#) { shell.executeCommand(CMD.EDIT_REDO); return 0; }
+		if(ctrl && vk == 'Z'#) { shell.executeCommand(CMD.EDIT_UNDO); return 0; }
+		if(ctrl && vk == 'Y'#) { shell.executeCommand(CMD.EDIT_REDO); return 0; }
+		if(ctrl && (vk == 0xBB/*OEM_PLUS*/ || vk == 0x6B/*ADD*/)) { shell.executeCommand(CMD.VIEW_ZOOM_IN); return 0; }
+		if(ctrl && (vk == 0xBD/*OEM_MINUS*/ || vk == 0x6D/*SUBTRACT*/)) { shell.executeCommand(CMD.VIEW_ZOOM_OUT); return 0; }
+		if(ctrl && (vk == '0'# || vk == 0x60/*NUMPAD0*/)) { shell.executeCommand(CMD.VIEW_ZOOM_RESET); return 0; }
+		if(ctrl && vk == 'C'#) { shell.executeCommand(CMD.EDIT_COPY); return 0; }
+		if(ctrl && vk == 'X'#) { shell.executeCommand(CMD.EDIT_CUT); return 0; }
+		if(ctrl && vk == 'V'#) { shell.executeCommand(CMD.EDIT_PASTE); return 0; }
+		if(ctrl && vk == 'A'#) { shell.executeCommand(CMD.EDIT_SELECTALL); return 0; }
+		if(ctrl && vk == 'D'#) { shell.executeCommand(CMD.EDIT_DUP_LINE); return 0; }
+		if(ctrl && vk == 'Q'#) { shell.executeCommand(CMD.EDIT_COMMENT_TOGGLE); return 0; }
+		if(ctrl && vk == 'F'#) { shell.executeCommand(CMD.SEARCH_FIND); return 0; }
+		if(ctrl && vk == 'H'#) { shell.executeCommand(CMD.SEARCH_REPLACE); return 0; }
+		if(ctrl && vk == 'G'#) { shell.executeCommand(CMD.SEARCH_GOTO); return 0; }
+		if(ctrl && vk == 0x71/*F2*/) { shell.executeCommand(CMD.SEARCH_BM_TOGGLE); return 0; }
+		if(!ctrl && vk == 0x71/*F2*/) { shell.executeCommand(CMD.SEARCH_BM_NEXT); return 0; }
+		if(vk == 0x7A/*F11*/) { shell.executeCommand(CMD.VIEW_FULLSCREEN); return 0; }
+		if(vk == 0x7B/*F12*/) { shell.executeCommand(CMD.VIEW_POSTIT); return 0; }
+
+		if(vk == 0x25/*LEFT*/)  { av.moveHorizontal(-1, shift, ctrl); macroEngine.recordStep("moveH", -1, shift); updateImePosition(); requestRedraw(); return 0; }
+		if(vk == 0x27/*RIGHT*/) { av.moveHorizontal(1, shift, ctrl);  macroEngine.recordStep("moveH", 1, shift);  updateImePosition(); requestRedraw(); return 0; }
+		if(vk == 0x26/*UP*/)    { av.moveVertical(-1, shift);         macroEngine.recordStep("moveV", -1, shift); updateImePosition(); requestRedraw(); return 0; }
+		if(vk == 0x28/*DOWN*/)  { av.moveVertical(1, shift);          macroEngine.recordStep("moveV", 1, shift);  updateImePosition(); requestRedraw(); return 0; }
+		if(vk == 0x24/*HOME*/)  { av.moveLineBoundary(false, shift);  macroEngine.recordStep("home", shift);      updateImePosition(); requestRedraw(); return 0; }
+		if(vk == 0x23/*END*/)   { av.moveLineBoundary(true, shift);   macroEngine.recordStep("end", shift);       updateImePosition(); requestRedraw(); return 0; }
+		if(vk == 0x21/*PGUP*/)  { av.moveVertical(-(av.lastVisibleLines - 2), shift); requestRedraw(); return 0; }
+		if(vk == 0x22/*PGDN*/)  { av.moveVertical(av.lastVisibleLines - 2, shift);    requestRedraw(); return 0; }
+		if(vk == 0x2D/*INS*/)   { av.overwriteMode = !av.overwriteMode; requestRedraw(); return 0; }
+		if(vk == 0x2E/*DEL*/)   { av.deleteForward(); macroEngine.recordStep("delete"); requestRedraw(); return 0; }
+		if(vk == 0x09/*TAB*/)   {
+			var tabStr = av.tabsToSpaces ? string.repeat(av.tabWidth, " ") : '\t';
+			av.insertText(tabStr); macroEngine.recordStep("insert", tabStr);
+			requestRedraw(); return 0;
+		}
+		if(vk == 0x0D/*ENTER*/) { av.insertNewlineWithAutoIndent(); macroEngine.recordStep("newline"); updateImePosition(); requestRedraw(); return 0; }
+		if(vk == 0x08/*BACK*/)  { av.backspace(); macroEngine.recordStep("backspace"); updateImePosition(); requestRedraw(); return 0; }
+	}
+	if(msg == 0x0102/*WM_CHAR*/) {
+		if(wParam >= 32 && wParam != 0x7F) {
+			if(wParam >= 0xD800 && wParam <= 0xDBFF) { pendingHighSurrogate = wParam; return 0; }
+			var ch;
+			if(wParam >= 0xDC00 && wParam <= 0xDFFF && pendingHighSurrogate !== null) {
+				var hi = pendingHighSurrogate;
+				pendingHighSurrogate = null;
+				ch = string.fromUtf16(string.pack(hi & 0xFF, (hi >> 8) & 0xFF, wParam & 0xFF, (wParam >> 8) & 0xFF));
+			} else {
+				pendingHighSurrogate = null;
+				ch = string.fromUtf16(string.pack(wParam & 0xFF, (wParam >> 8) & 0xFF));
+			}
+			if(shell.incSearch.visible) {
+				shell.incSearch.query = shell.incSearch.query ++ ch;
+				shell.updateIncrementalSearch(0);
+				requestRedraw();
+				return 0;
+			}
+			var avCur = workspace.getActiveView();
+			avCur.insertText(ch);
+			shell.onTypedChar(avCur, ch);
+			shell.updateCursorIntel(avCur);
+			macroEngine.recordStep("insert", ch);
+			updateImePosition();
+			requestRedraw();
+			return 0;
+		}
+	}
+	if(msg == 0x0233/*WM_DROPFILES*/) {
+		var hDrop = wParam;
+		var cnt = _apiDragQueryFileW(hDrop, 0xFFFFFFFF, null, 0);
+		for(i = 0; cnt - 1; 1) {
+			var need = _apiDragQueryFileW(hDrop, i, null, 0);
+			if(need > 0) {
+				var buf = _raw.buffer((need + 2) * 2);
+				var n = _apiDragQueryFileW(hDrop, i, buf, need + 1);
+				if(n > 0) workspace.openFile(string.fromUtf16(_raw.tostring(buf, 1, n * 2)));
+			}
+		}
+		_apiDragFinish(hDrop);
+		requestRedraw();
+		return 0;
+	}
+	if(msg == 0x0010/*WM_CLOSE*/) {
+		_apiKillTimer(hwnd, 101);
+		_apiKillTimer(hwnd, 102);
+		if(configStore.prefs.backup.snapshotEnabled) sessionMgr.saveSnapshot(workspace);
+		macroEngine.persistToFile();
+		configStore.save(docking.exportLayout());
+		docking.release();
+		renderer.release();
+	}
+};
+
+mainForm.show();
+// aardio win.form.show() 在高 DPI 下会自动按缩放比放大窗口，show() 后立即用 SPI_GETWORKAREA 锁定为精确工作区安全尺寸并居中
+_apiSetWindowPos(mainForm.hwnd, 0, winX, winY, targetPhysW, targetPhysH, 0x0004/*SWP_NOZORDER*/);
+var _, postRc = _apiGetClientRect(mainForm.hwnd, { int l = 0; int t = 0; int r = targetPhysW; int b = targetPhysH });
+physW = math.max(1, postRc.r); physH = math.max(1, postRc.b);
+dipW = math.max(1, physW / dpiScale); dipH = math.max(1, physH / dpiScale);
+renderer.resize(physW, physH);
+requestRedraw();
+win.loopMessage();

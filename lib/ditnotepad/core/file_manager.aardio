@@ -1,0 +1,477 @@
+// lib/ditnotepad/core/file_manager.aardio
+// 对标 Notepad++ MainFileManager：文件生命周期、MRU 30 条、编码重新解释/转换、系统只读、回收站删除、大文件保护
+
+import ditnotepad.core.piece_tree;
+import ditnotepad.core.encoding;
+import ditnotepad.core.system_io;
+
+namespace ditnotepad.core;
+
+var _string = ..string;
+var _table = ..table;
+var _raw = ..raw;
+var _enc = ..ditnotepad.core.encoding;
+
+var _k32 = _raw.loadDll("kernel32.dll");
+var _s32 = _raw.loadDll("shell32.dll");
+
+var _apiGetFileAttrsW = _k32.api("GetFileAttributesW", "INT(ustring path)");
+var _apiSetFileAttrsW = _k32.api("SetFileAttributesW", "bool(ustring path, INT attrs)");
+var _apiMoveFileExW   = _k32.api("MoveFileExW", "bool(ustring src, ustring dst, INT flags)");
+var _apiSHFileOpW     = _s32.api("SHFileOperationW", "int(pointer op)");
+var _is64 = (_raw.sizeof("pointer") == 8);
+
+var _FILE_ATTRIBUTE_READONLY = 0x00000001;
+var _INVALID_FILE_ATTRIBUTES = 0xFFFFFFFF;
+
+var _detectLangByPathAndHead = function(path, text) {
+	if(path && #path > 0) {
+		var lp = _string.lower(path);
+		var extMap = {
+			[".c"] = "c"; [".h"] = "cpp"; [".cpp"] = "cpp"; [".cxx"] = "cpp"; [".hpp"] = "cpp";
+			[".cs"] = "csharp"; [".java"] = "java"; [".py"] = "python"; [".pyw"] = "python";
+			[".js"] = "javascript"; [".mjs"] = "javascript"; [".cjs"] = "javascript";
+			[".ts"] = "typescript"; [".tsx"] = "typescript"; [".jsx"] = "javascript";
+			[".html"] = "html"; [".htm"] = "html"; [".xml"] = "xml"; [".svg"] = "xml"; [".xaml"] = "xml";
+			[".css"] = "css"; [".scss"] = "css"; [".less"] = "css";
+			[".json"] = "json"; [".yaml"] = "yaml"; [".yml"] = "yaml"; [".toml"] = "toml";
+			[".sql"] = "sql"; [".sh"] = "bash"; [".bash"] = "bash"; [".zsh"] = "bash";
+			[".bat"] = "batch"; [".cmd"] = "batch"; [".ps1"] = "powershell";
+			[".md"] = "markdown"; [".markdown"] = "markdown"; [".mdown"] = "markdown"; [".mkd"] = "markdown";
+			[".lua"] = "lua"; [".php"] = "php"; [".go"] = "go"; [".rs"] = "rust";
+			[".aardio"] = "aardio"; [".aarjit"] = "aardio"; [".aau"] = "aardio";
+			[".ini"] = "ini"; [".cfg"] = "ini"; [".conf"] = "ini";
+			[".diff"] = "diff"; [".patch"] = "diff"; [".rb"] = "ruby";
+			[".r"] = "r"; [".swift"] = "swift"; [".kt"] = "kotlin"; [".dockerfile"] = "bash";
+		};
+		var dot = _string.lastIndexAny(lp, ".");
+		if(dot) {
+			var ext = _string.slice(lp, dot);
+			if(extMap[ext]) return extMap[ext];
+		}
+	}
+	// 首行内容识别（对标 Notepad++ Buffer::checkLangFromFirstLine）
+	if(text && #text > 0) {
+		var head = _string.slice(text, 1, ..math.min(#text, 256));
+		var nl = _string.indexAny(head, '\r\n');
+		if(nl) head = _string.slice(head, 1, nl - 1);
+		var lh = _string.lower(_string.trim(head));
+		if(_string.startWith(lh, "<?xml")) return "xml";
+		if(_string.startWith(lh, "<?php")) return "php";
+		if(_string.startWith(lh, "<!doctype html") || _string.startWith(lh, "<html")) return "html";
+		if(_string.startWith(lh, "#!")) {
+			if(_string.indexOf(lh, "python")) return "python";
+			if(_string.indexOf(lh, "node")) return "javascript";
+			if(_string.indexOf(lh, "bash") || _string.indexOf(lh, "/sh")) return "bash";
+			if(_string.indexOf(lh, "lua")) return "lua";
+			if(_string.indexOf(lh, "php")) return "php";
+		}
+	}
+	return "plain";
+};
+
+var _isSystemReadOnly = function(path) {
+	if(!path || #path == 0) return false;
+	var attr = _apiGetFileAttrsW(path);
+	if(attr == _INVALID_FILE_ATTRIBUTES) return false;
+	return (attr & _FILE_ATTRIBUTE_READONLY) != 0;
+};
+
+var _setSystemReadOnly = function(path, ro) {
+	if(!path || #path == 0) return false;
+	var attr = _apiGetFileAttrsW(path);
+	if(attr == _INVALID_FILE_ATTRIBUTES) return false;
+	var nextAttr = ro ? (attr | _FILE_ATTRIBUTE_READONLY) : (attr & (~_FILE_ATTRIBUTE_READONLY));
+	return _apiSetFileAttrsW(path, nextAttr) ? true : false;
+};
+
+// P0-6 修复：Win32 x86 下 SHFILEOPSTRUCTW 为 pshpack1（30 字节，fAnyOperationsAborted 在偏移 18）；Win64 为 8 字节对齐（56 字节）
+var _moveToRecycleBin = function(path) {
+	if(!path || !..io.exist(path)) return false;
+	var u16 = _string.toUtf16(path) ++ '\x00\x00\x00\x00';
+	var buf = _raw.buffer(u16);
+	var flags = 0x0040/*FOF_ALLOWUNDO*/ | 0x0010/*FOF_NOCONFIRMATION*/ | 0x0004/*FOF_SILENT*/ | 0x0400/*FOF_NOERRORUI*/;
+	if(_is64) {
+		var op64 = _raw.buffer({
+			addr hwnd = 0;
+			INT wFunc = 3/*FO_DELETE*/;
+			INT _pad0 = 0;
+			pointer pFrom = buf;
+			pointer pTo = null;
+			WORD fFlags = flags;
+			WORD _pad1 = 0;
+			int fAnyOperationsAborted = 0;
+			pointer hNameMappings = null;
+			pointer lpszProgressTitle = null;
+		});
+		return _apiSHFileOpW(op64) == 0;
+	}
+	var op32 = _raw.buffer(30);
+	_raw.copy(op32, { INT hwnd = 0; INT wFunc = 3; pointer pFrom = buf; pointer pTo = null; WORD fFlags = flags }, 18);
+	return _apiSHFileOpW(op32) == 0;
+};
+
+var _getFileSize = function(path) {
+	var f = ..io.open(path, "rb");
+	if(!f) return 0;
+	var sz = f.size();
+	f.close();
+	return sz || 0;
+};
+
+class FileManager {
+	ctor(opts) {
+		opts = opts || {};
+		this.buffers = {};       // array of Buffer records
+		this.nextDocId = 1;
+		this.nextUntitled = 1;
+		this.recentFiles = {};   // MRU, max 30
+		this.maxRecent = 30;
+		this.closedFiles = {};   // Restore Last Closed File stack
+		this.largeFileThreshold = opts.largeFileThreshold || (200 * 1024 * 1024); // 200 MiB
+		this.defaultEncoding = opts.defaultEncoding || "utf8";
+		this.defaultEol = opts.defaultEol || '\r\n';
+		this.defaultLang = opts.defaultLang || "plain";
+		this.backupMode = opts.backupMode || "none"; // "none" | "simple" | "verbose"
+		this.backupDir = opts.backupDir || null;
+	};
+
+	addRecent = function(path) {
+		if(!path || #path == 0) return;
+		var norm = ..io.fullpath(path);
+		for(i = #this.recentFiles; 1; -1) {
+			if(_string.lower(this.recentFiles[i]) == _string.lower(norm)) {
+				_table.remove(this.recentFiles, i);
+			}
+		}
+		_table.insert(this.recentFiles, norm, 1);
+		while(#this.recentFiles > this.maxRecent) {
+			_table.pop(this.recentFiles);
+		}
+	};
+
+	clearRecent = function() {
+		this.recentFiles = {};
+	};
+
+	hasBufferTitle = function(title) {
+		if(!title) return false;
+		var lt = _string.lower(title);
+		for(i = 1; #this.buffers; 1) {
+			if(this.buffers[i] && this.buffers[i].title && _string.lower(this.buffers[i].title) == lt) return true;
+		}
+		return false;
+	};
+
+	createNew = function(initialText, opts) {
+		opts = opts || {};
+		var id = this.nextDocId;
+		this.nextDocId += 1;
+		var title = opts.title;
+		if(title && #title > 0) {
+			// 若从会话恢复了 "new N"，推进计数器避免后续新建文档重复编号
+			var numStr = _string.match(title, "^new\s+(\d+)$");
+			if(numStr) {
+				var n = ..tonumber(numStr);
+				if(n !== null && n >= this.nextUntitled) this.nextUntitled = n + 1;
+			}
+		} else {
+			// 始终跳过当前已打开标签占用的 "new N"，保证编号严格递增且零重复
+			while(this.hasBufferTitle("new " ++ tostring(this.nextUntitled))) {
+				this.nextUntitled += 1;
+			}
+			title = "new " ++ tostring(this.nextUntitled);
+			this.nextUntitled += 1;
+		}
+		var doc = ..ditnotepad.core.PieceTree(initialText || "", {
+			eol = opts.eol || this.defaultEol;
+			encoding = opts.encoding || this.defaultEncoding;
+			filePath = opts.filePath || "";
+			lang = opts.lang || this.defaultLang || "plain";
+		});
+		var buf = {
+			id = id;
+			title = title;
+			filePath = opts.filePath || "";
+			isUntitled = (!opts.filePath || #opts.filePath == 0);
+			doc = doc;
+			rawBytes = null; // 保留原始字节以支持无损“重新解释编码”
+			pinned = false;
+			tabColor = 0;    // 0 = none, 1..5 = N++ tab color
+			monitoring = false;
+			sysReadOnly = false;
+			wordWrap = false;
+			rtl = false;
+			lastModTime = 0;
+			backupFilePath = "";
+		};
+		_table.push(this.buffers, buf);
+		return buf;
+	};
+
+	findByPath = function(path) {
+		if(!path || #path == 0) return null;
+		var lp = _string.lower(..io.fullpath(path));
+		for(i = 1; #this.buffers; 1) {
+			var b = this.buffers[i];
+			if(b.filePath && #b.filePath > 0 && _string.lower(..io.fullpath(b.filePath)) == lp) {
+				return b;
+			}
+		}
+		return null;
+	};
+
+	openFile = function(path, forceEncoding) {
+		if(!path || #path == 0) return null, "Empty path";
+		if(..ditnotepad.core.isUncPath(path)) {
+			var okUnc, why = ..ditnotepad.core.probePathWithTimeout(path, 1500);
+			if(!okUnc) return null, "SMB path unreachable (" ++ tostring(why) ++ "): " ++ tostring(path);
+		}
+		if(!..io.exist(path)) return null, "File does not exist: " ++ tostring(path);
+		var fullPath = ..io.fullpath(path);
+		var existing = this.findByPath(fullPath);
+		if(existing) return existing, null, true;
+
+		var fsize = _getFileSize(fullPath);
+		var isLarge = (fsize >= this.largeFileThreshold);
+		var rawBytes = "";
+		if(isLarge) {
+			// 大文件走 Win32 CreateFileMappingW + MapViewOfFile 4MB 分块内存映射读取
+			var okM, _, chunks = ..ditnotepad.core.readFileMmapChunks(fullPath, 4 * 1024 * 1024);
+			if(okM && chunks) rawBytes = _string.join(chunks, "");
+			else rawBytes = ..string.load(fullPath) || "";
+		} else {
+			rawBytes = ..string.load(fullPath) || "";
+		}
+		var encId = forceEncoding || _enc.detectEncoding(rawBytes);
+		var text = _enc.decode(rawBytes, encId);
+		var eol = _enc.detectEol(text);
+		var lang = isLarge ? "plain" : _detectLangByPathAndHead(fullPath, text);
+		var sp = ..io.splitpath(fullPath);
+		var title = sp ? sp.file : fullPath;
+
+		var buf = this.createNew(text, {
+			title = title;
+			filePath = fullPath;
+			eol = eol;
+			encoding = encId;
+			lang = lang;
+		});
+		buf.isUntitled = false;
+		buf.doc.isLargeFile = isLarge;
+		// 小于 20MB 保留 rawBytes 以支持一键无损重新解释编码
+		if(#rawBytes <= 20 * 1024 * 1024) buf.rawBytes = rawBytes;
+		buf.sysReadOnly = _isSystemReadOnly(fullPath);
+		if(buf.sysReadOnly) buf.doc.readOnly = true;
+		buf.lastModTime = ..time.tick();
+		this.addRecent(fullPath);
+		return buf, null, false;
+	};
+
+	reloadFromDisk = function(buf, forceEncoding) {
+		if(!buf || buf.isUntitled || !..io.exist(buf.filePath)) return false, "Cannot reload untitled or missing file";
+		var rawBytes = ..string.load(buf.filePath) || "";
+		var encId = forceEncoding || _enc.detectEncoding(rawBytes);
+		var text = _enc.decode(rawBytes, encId);
+		buf.doc.encoding = encId;
+		buf.doc.eol = _enc.detectEol(text);
+		buf.doc.loadText(text, true);
+		if(#rawBytes <= 20 * 1024 * 1024) buf.rawBytes = rawBytes;
+		buf.sysReadOnly = _isSystemReadOnly(buf.filePath);
+		return true;
+	};
+
+	// Notepad++ Encoding -> 重新解释编码（不标脏，基于原始字节或磁盘重新解码）
+	reinterpretEncoding = function(buf, targetEnc) {
+		if(!buf || !targetEnc) return false;
+		var raw = buf.rawBytes;
+		if(!raw && !buf.isUntitled && ..io.exist(buf.filePath)) {
+			raw = ..string.load(buf.filePath);
+		}
+		if(!raw) {
+			buf.doc.encoding = targetEnc;
+			return true;
+		}
+		var text = _enc.decode(raw, targetEnc);
+		buf.doc.encoding = targetEnc;
+		buf.doc.loadText(text, true);
+		return true;
+	};
+
+	// Notepad++ Encoding -> 转换编码（修改编码标识、标脏、清空 Undo 栈）
+	convertEncoding = function(buf, targetEnc) {
+		if(!buf || !targetEnc) return false;
+		if(buf.doc.encoding == targetEnc) return true;
+		buf.doc.encoding = targetEnc;
+		buf.doc.clearUndoHistory();
+		buf.doc.version += 1;
+		buf.doc.dirty = true;
+		return true;
+	};
+
+	// EOL 转换
+	convertEol = function(buf, targetEol) {
+		if(!buf || buf.doc.readOnly) return false;
+		var cur = buf.doc.getText();
+		var converted = _enc.convertEol(cur, targetEol);
+		buf.doc.eol = targetEol;
+		if(converted != cur) {
+			buf.doc.replaceRange(0, buf.doc.length(), converted);
+		}
+		return true;
+	};
+
+	performSaveBackup = function(path) {
+		if(this.backupMode == "none" || !..io.exist(path)) return;
+		var raw = ..string.load(path);
+		if(!raw) return;
+		var sp = ..io.splitpath(path);
+		if(this.backupMode == "simple") {
+			if(this.backupDir) ..io.createDir(this.backupDir);
+			var dst = this.backupDir ? ..io.joinpath(this.backupDir, sp.file ++ ".bak") : (path ++ ".bak");
+			..string.save(dst, raw);
+		} elseif(this.backupMode == "verbose") {
+			var bdir = this.backupDir || ..io.joinpath(sp.dir, "nppBackup");
+			..io.createDir(bdir);
+			var tm = ..time();
+			tm.format = "%Y-%m-%d_%H%M%S";
+			var dst = ..io.joinpath(bdir, sp.file ++ "." ++ tostring(tm) ++ ".bak");
+			..string.save(dst, raw);
+		}
+	};
+
+	saveBuffer = function(buf, targetPath, isCopy) {
+		if(!buf) return false, "null buffer";
+		var dstPath = targetPath || buf.filePath;
+		if(!dstPath || #dstPath == 0) return false, "no target path";
+		dstPath = ..io.fullpath(dstPath);
+		if(!isCopy && dstPath == buf.filePath && (buf.doc.readOnly || buf.sysReadOnly)) {
+			return false, "READ_ONLY";
+		}
+
+		if(!isCopy) this.performSaveBackup(dstPath);
+
+		var text = buf.doc.getText();
+		var encoded = _enc.encode(text, buf.doc.encoding);
+		// 唯一临时名原子写盘，避免并发冲突与覆盖破坏
+		var tmpPath = dstPath ++ "." ++ tostring(..time.tick()) ++ ".dit_tmp";
+		var ok = ..string.save(tmpPath, encoded);
+		if(!ok) return false, "ACCESS_DENIED_OR_IO_ERROR";
+		var moved = _apiMoveFileExW(tmpPath, dstPath, 0x00000001/*MOVEFILE_REPLACE_EXISTING*/ | 0x00000008/*MOVEFILE_WRITE_THROUGH*/);
+		if(!moved) {
+			..io.remove(tmpPath);
+			return false, "ACCESS_DENIED_OR_LOCKED";
+		}
+
+		if(!isCopy) {
+			buf.filePath = dstPath;
+			buf.doc.filePath = dstPath;
+			buf.isUntitled = false;
+			var sp = ..io.splitpath(dstPath);
+			if(sp) buf.title = sp.file;
+			if(buf.doc.lang == "plain") buf.doc.lang = _detectLangByPathAndHead(dstPath, text);
+			if(#encoded <= 20 * 1024 * 1024) buf.rawBytes = encoded;
+			buf.doc.markSaved();
+			this.addRecent(dstPath);
+		}
+		return true;
+	};
+
+	saveAll = function() {
+		var saved = 0;
+		var failed = {};
+		for(i = 1; #this.buffers; 1) {
+			var b = this.buffers[i];
+			if(b.doc.dirty && !b.isUntitled) {
+				var ok, err = this.saveBuffer(b);
+				if(ok) saved += 1;
+				else _table.push(failed, { buf = b; err = err });
+			}
+		}
+		return saved, failed;
+	};
+
+	renameBuffer = function(buf, newPath) {
+		if(!buf || !newPath || #newPath == 0) return false;
+		var dst = ..io.fullpath(newPath);
+		if(!buf.isUntitled && ..io.exist(buf.filePath)) {
+			var moved = _apiMoveFileExW(buf.filePath, dst, 0x00000001/*REPLACE_EXISTING*/);
+			if(!moved) return false;
+		}
+		buf.filePath = dst;
+		buf.isUntitled = false;
+		var sp = ..io.splitpath(dst);
+		if(sp) buf.title = sp.file;
+		buf.doc.filePath = dst;
+		buf.doc.lang = _detectLangByPathAndHead(dst, buf.doc.getText());
+		return true;
+	};
+
+	deleteToRecycleBin = function(buf) {
+		if(!buf || buf.isUntitled) return false;
+		var ok = _moveToRecycleBin(buf.filePath);
+		if(ok) this.closeBuffer(buf);
+		return ok;
+	};
+
+	toggleSystemReadOnly = function(buf) {
+		if(!buf || buf.isUntitled) return false;
+		var nextRo = !buf.sysReadOnly;
+		if(_setSystemReadOnly(buf.filePath, nextRo)) {
+			buf.sysReadOnly = nextRo;
+			buf.doc.readOnly = nextRo;
+			return true;
+		}
+		return false;
+	};
+
+	closeBuffer = function(buf) {
+		if(!buf) return false;
+		for(i = 1; #this.buffers; 1) {
+			if(this.buffers[i] == buf) {
+				if(!buf.isUntitled && #buf.filePath > 0) {
+					_table.push(this.closedFiles, buf.filePath);
+					if(#this.closedFiles > 30) _table.remove(this.closedFiles, 1);
+				}
+				_table.remove(this.buffers, i);
+				return true;
+			}
+		}
+		return false;
+	};
+
+	restoreLastClosed = function() {
+		while(#this.closedFiles > 0) {
+			var p = _table.pop(this.closedFiles);
+			if(p && ..io.exist(p)) {
+				return this.openFile(p);
+			}
+		}
+		return null;
+	};
+
+	closeBatch = function(mode, activeBuf) {
+		var activeIdx = 0;
+		for(i = 1; #this.buffers; 1) {
+			if(this.buffers[i] == activeBuf) { activeIdx = i; break; }
+		}
+		var toClose = {};
+		for(i = 1; #this.buffers; 1) {
+			var b = this.buffers[i];
+			var hit = false;
+			if(mode == "all") hit = true;
+			elseif(mode == "but_active") hit = (b != activeBuf);
+			elseif(mode == "but_pinned") hit = (!b.pinned);
+			elseif(mode == "to_left") hit = (activeIdx > 0 && i < activeIdx && !b.pinned);
+			elseif(mode == "to_right") hit = (activeIdx > 0 && i > activeIdx && !b.pinned);
+			elseif(mode == "unchanged") hit = (!b.doc.dirty && !b.pinned);
+			if(hit) _table.push(toClose, b);
+		}
+		for(i = 1; #toClose; 1) {
+			this.closeBuffer(toClose[i]);
+		}
+		return #toClose;
+	};
+}
+
+detectLangByPathAndHead = _detectLangByPathAndHead;

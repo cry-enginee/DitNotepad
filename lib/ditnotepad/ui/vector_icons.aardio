@@ -1,0 +1,166 @@
+// lib/ditnotepad/ui/vector_icons.aardio
+// 纯 Direct2D 16x16 Fluent 线性矢量图标库（任意 DPI 100%-250% 矢量锐利，自动随主题着色）
+
+namespace ditnotepad.ui;
+
+// 在 (cx, cy) 中心绘制 16x16 矢量图标
+drawVectorIcon = function(r, kind, cx, cy, color, accent) {
+	if(!r || !kind) return;
+	var x = cx - 8;
+	var y = cy - 8;
+	var sw = 1.3;
+	var ac = accent || color;
+
+	if(kind == "new") {
+		// 折角文档 + 小加号
+		r.drawLine(x + 3, y + 2, x + 10, y + 2, color, sw);
+		r.drawLine(x + 10, y + 2, x + 13, y + 5, color, sw);
+		r.drawLine(x + 13, y + 5, x + 13, y + 14, color, sw);
+		r.drawLine(x + 13, y + 14, x + 3, y + 14, color, sw);
+		r.drawLine(x + 3, y + 14, x + 3, y + 2, color, sw);
+		r.drawLine(x + 10, y + 2, x + 10, y + 5, color, sw);
+		r.drawLine(x + 10, y + 5, x + 13, y + 5, color, sw);
+		r.drawLine(x + 6, y + 9.5, x + 10, y + 9.5, ac, sw);
+		r.drawLine(x + 8, y + 7.5, x + 8, y + 11.5, ac, sw);
+	} elseif(kind == "open") {
+		// 文件夹
+		r.drawLine(x + 2, y + 4, x + 6.5, y + 4, color, sw);
+		r.drawLine(x + 6.5, y + 4, x + 8, y + 6, color, sw);
+		r.drawLine(x + 8, y + 6, x + 14, y + 6, color, sw);
+		r.drawLine(x + 14, y + 6, x + 14, y + 13, color, sw);
+		r.drawLine(x + 14, y + 13, x + 2, y + 13, color, sw);
+		r.drawLine(x + 2, y + 13, x + 2, y + 4, color, sw);
+		r.drawLine(x + 2, y + 8, x + 14, y + 8, color, 1.0);
+	} elseif(kind == "save") {
+		// 软盘
+		r.drawRoundedRect(x + 2, y + 2, 12, 12, 1.5, color, sw);
+		r.drawRect(x + 5, y + 2, 6, 4.5, color, 1.1);
+		r.drawRect(x + 4.5, y + 9, 7, 5, ac, 1.1);
+	} elseif(kind == "save_all") {
+		// 双层保存
+		r.drawLine(x + 4, y + 1.5, x + 14.5, y + 1.5, color, 1.1);
+		r.drawLine(x + 14.5, y + 1.5, x + 14.5, y + 12, color, 1.1);
+		r.drawRoundedRect(x + 1.5, y + 4, 10.5, 10.5, 1.2, color, sw);
+		r.drawRect(x + 4, y + 4, 5.5, 3.5, color, 1.0);
+		r.drawRect(x + 3.5, y + 10, 6.5, 4.5, ac, 1.0);
+	} elseif(kind == "cut") {
+		// 剪刀
+		r.drawLine(x + 4, y + 3, x + 13, y + 11, color, sw);
+		r.drawLine(x + 13, y + 3, x + 4, y + 11, color, sw);
+		r.fillCircle(x + 4.5, y + 12.2, 2.0, color);
+		r.fillCircle(x + 11.5, y + 12.2, 2.0, color);
+	} elseif(kind == "copy") {
+		// 双页复制
+		r.drawRoundedRect(x + 5.5, y + 2, 8.5, 10, 1.2, color, sw);
+		r.drawLine(x + 2.5, y + 5, x + 2.5, y + 14, color, sw);
+		r.drawLine(x + 2.5, y + 14, x + 10.5, y + 14, color, sw);
+		r.drawLine(x + 2.5, y + 5, x + 5.5, y + 5, color, sw);
+	} elseif(kind == "paste") {
+		// 剪贴板
+		r.drawRoundedRect(x + 3, y + 3.5, 10, 11, 1.5, color, sw);
+		r.fillRoundedRect(x + 5.5, y + 1.8, 5, 3, 1, ac);
+		r.drawLine(x + 5.5, y + 8, x + 10.5, y + 8, color, 1.1);
+		r.drawLine(x + 5.5, y + 11, x + 9.5, y + 11, color, 1.1);
+	} elseif(kind == "undo") {
+		// 左弯撤销箭头
+		r.drawLine(x + 3, y + 6, x + 11, y + 6, color, sw);
+		r.drawLine(x + 11, y + 6, x + 13, y + 8, color, sw);
+		r.drawLine(x + 13, y + 8, x + 13, y + 11, color, sw);
+		r.drawLine(x + 13, y + 11, x + 11, y + 13, color, sw);
+		r.drawLine(x + 11, y + 13, x + 6, y + 13, color, sw);
+		r.drawLine(x + 3, y + 6, x + 6, y + 3, color, sw);
+		r.drawLine(x + 3, y + 6, x + 6, y + 9, color, sw);
+	} elseif(kind == "redo") {
+		// 右弯重做箭头
+		r.drawLine(x + 13, y + 6, x + 5, y + 6, color, sw);
+		r.drawLine(x + 5, y + 6, x + 3, y + 8, color, sw);
+		r.drawLine(x + 3, y + 8, x + 3, y + 11, color, sw);
+		r.drawLine(x + 3, y + 11, x + 5, y + 13, color, sw);
+		r.drawLine(x + 5, y + 13, x + 10, y + 13, color, sw);
+		r.drawLine(x + 13, y + 6, x + 10, y + 3, color, sw);
+		r.drawLine(x + 13, y + 6, x + 10, y + 9, color, sw);
+	} elseif(kind == "find") {
+		// 放大镜
+		r.drawRoundedRect(x + 2.5, y + 2.5, 8.5, 8.5, 4.25, color, sw);
+		r.drawLine(x + 9.8, y + 9.8, x + 14, y + 14, color, 1.8);
+	} elseif(kind == "goto") {
+		// 跳转行箭头
+		r.drawLine(x + 2, y + 8, x + 12, y + 8, color, sw);
+		r.drawLine(x + 8.5, y + 4.5, x + 12, y + 8, color, sw);
+		r.drawLine(x + 8.5, y + 11.5, x + 12, y + 8, color, sw);
+		r.drawLine(x + 14, y + 3, x + 14, y + 13, ac, 1.5);
+	} elseif(kind == "wrap") {
+		// 自动换行折返箭头
+		r.drawLine(x + 2, y + 4, x + 14, y + 4, color, sw);
+		r.drawLine(x + 2, y + 8, x + 12, y + 8, color, sw);
+		r.drawLine(x + 12, y + 8, x + 13.5, y + 9.5, color, sw);
+		r.drawLine(x + 13.5, y + 9.5, x + 12, y + 11.5, color, sw);
+		r.drawLine(x + 12, y + 11.5, x + 7.5, y + 11.5, color, sw);
+		r.drawLine(x + 9.5, y + 9.5, x + 7.5, y + 11.5, color, sw);
+		r.drawLine(x + 9.5, y + 13.5, x + 7.5, y + 11.5, color, sw);
+		r.drawLine(x + 2, y + 12, x + 5.5, y + 12, color, sw);
+	} elseif(kind == "symbols") {
+		// 段落符号 ¶
+		r.drawLine(x + 8.5, y + 2.5, x + 8.5, y + 14, color, sw);
+		r.drawLine(x + 11.5, y + 2.5, x + 11.5, y + 14, color, sw);
+		r.drawLine(x + 6, y + 2.5, x + 13, y + 2.5, color, sw);
+		r.drawRoundedRect(x + 3.5, y + 2.5, 5, 5.5, 2.5, color, sw);
+	} elseif(kind == "split") {
+		// 双视图分屏
+		r.drawRoundedRect(x + 2, y + 3, 12, 10, 1.5, color, sw);
+		r.drawLine(x + 8, y + 3, x + 8, y + 13, ac, sw);
+	} elseif(kind == "docmap") {
+		// 文档结构图缩略条
+		r.drawRoundedRect(x + 2, y + 2.5, 12, 11, 1.5, color, sw);
+		r.drawLine(x + 9.5, y + 2.5, x + 9.5, y + 13.5, color, 1.0);
+		r.fillRect(x + 10.5, y + 4.5, 2.5, 4.5, ac);
+		r.drawLine(x + 4, y + 5.5, x + 8, y + 5.5, color, 1.0);
+		r.drawLine(x + 4, y + 8.5, x + 7.5, y + 8.5, color, 1.0);
+		r.drawLine(x + 4, y + 11, x + 8, y + 11, color, 1.0);
+	} elseif(kind == "workspace") {
+		// 左侧目录树
+		r.drawRoundedRect(x + 2, y + 2.5, 12, 11, 1.5, color, sw);
+		r.drawLine(x + 6.5, y + 2.5, x + 6.5, y + 13.5, color, 1.0);
+		r.drawLine(x + 3.5, y + 5.5, x + 5.5, y + 5.5, ac, 1.2);
+		r.drawLine(x + 3.5, y + 8, x + 5.5, y + 8, color, 1.1);
+		r.drawLine(x + 3.5, y + 10.5, x + 5.5, y + 10.5, color, 1.1);
+	} elseif(kind == "funclist") {
+		// 函数括号 { }
+		r.drawText("{ƒ}", x - 2, y - 1, 20, 18, color, "Consolas", 11.5, 700, 0, 2, 2, false);
+	} elseif(kind == "theme") {
+		// 半明半暗主题圆
+		r.drawRoundedRect(x + 3, y + 3, 10, 10, 5, color, sw);
+		r.fillRect(x + 8, y + 3.5, 4.5, 9, ac);
+	} elseif(kind == "zoom_in") {
+		r.drawRoundedRect(x + 2.5, y + 2.5, 8.5, 8.5, 4.25, color, sw);
+		r.drawLine(x + 9.8, y + 9.8, x + 13.5, y + 13.5, color, 1.6);
+		r.drawLine(x + 4.8, y + 6.8, x + 8.8, y + 6.8, ac, 1.2);
+		r.drawLine(x + 6.8, y + 4.8, x + 6.8, y + 8.8, ac, 1.2);
+	} elseif(kind == "zoom_out") {
+		r.drawRoundedRect(x + 2.5, y + 2.5, 8.5, 8.5, 4.25, color, sw);
+		r.drawLine(x + 9.8, y + 9.8, x + 13.5, y + 13.5, color, 1.6);
+		r.drawLine(x + 4.8, y + 6.8, x + 8.8, y + 6.8, ac, 1.2);
+	} elseif(kind == "markdown") {
+		// Markdown M↓ 徽章图标
+		r.drawRoundedRect(x + 1.5, y + 3, 13, 10, 1.8, color, sw);
+		r.drawLine(x + 3.8, y + 10.5, x + 3.8, y + 5.5, color, 1.3);
+		r.drawLine(x + 3.8, y + 5.5, x + 6.0, y + 8.2, color, 1.2);
+		r.drawLine(x + 6.0, y + 8.2, x + 8.2, y + 5.5, color, 1.2);
+		r.drawLine(x + 8.2, y + 5.5, x + 8.2, y + 10.5, color, 1.3);
+		r.drawLine(x + 11.4, y + 5.5, x + 11.4, y + 10.5, ac, 1.3);
+		r.drawLine(x + 9.9, y + 8.8, x + 11.4, y + 10.5, ac, 1.2);
+		r.drawLine(x + 12.9, y + 8.8, x + 11.4, y + 10.5, ac, 1.2);
+	} elseif(kind == "prefs") {
+		// 齿轮
+		r.drawRoundedRect(x + 4.5, y + 4.5, 7, 7, 3.5, color, sw);
+		r.fillCircle(cx, cy, 1.5, ac);
+		r.drawLine(cx, y + 1.8, cx, y + 4, color, 1.4);
+		r.drawLine(cx, y + 12, cx, y + 14.2, color, 1.4);
+		r.drawLine(x + 1.8, cy, x + 4, cy, color, 1.4);
+		r.drawLine(x + 12, cy, x + 14.2, cy, color, 1.4);
+		r.drawLine(x + 3.5, y + 3.5, x + 5, y + 5, color, 1.3);
+		r.drawLine(x + 11, y + 11, x + 12.5, y + 12.5, color, 1.3);
+		r.drawLine(x + 12.5, y + 3.5, x + 11, y + 5, color, 1.3);
+		r.drawLine(x + 5, y + 11, x + 3.5, y + 12.5, color, 1.3);
+	}
+};

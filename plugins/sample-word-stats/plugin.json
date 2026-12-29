@@ -1,0 +1,8 @@
+{
+  "id": "sample-word-stats",
+  "name": "Word & Line Statistics",
+  "version": "1.0.0",
+  "lang": "aardio",
+  "entry": "main.aardio",
+  "description": "Sample DIT native plugin demonstrating DitNotepadPluginV1 commands and lifecycle hooks"
+}

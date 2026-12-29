@@ -1,0 +1,555 @@
+// lib/ditnotepad/ui/markdown_preview.aardio
+// Direct2D + DirectWrite GPU 实时 Markdown (GFM) 预览渲染面板
+// 支持：H1-H6 标题、加粗/斜体/删除线/行内代码/超链接、围栏代码块语法高亮、引用块、无序/有序/任务复选列表、GFM 表格、分割线、暗/亮主题自动适配、独立滚轮滚动
+
+import ditnotepad.d2d.com_vtable;
+
+namespace ditnotepad.ui;
+
+var _string = ..string;
+var _table = ..table;
+var _math = ..math;
+var _cv = ..ditnotepad.d2d.com_vtable;
+
+var _splitTableCells = function(line) {
+	var t = _string.trim(line);
+	if(_string.startWith(t, "|")) t = _string.slice(t, 2);
+	if(_string.endWith(t, "|")) t = _string.slice(t, 1, #t - 1);
+	var cells = {};
+	var start = 1;
+	var n = #t;
+	while(start <= n + 1) {
+		var p = _string.indexOf(t, "|", start);
+		if(!p) {
+			_table.push(cells, _string.trim(_string.slice(t, start)));
+			break;
+		}
+		_table.push(cells, _string.trim(_string.slice(t, start, p - 1)));
+		start = p + 1;
+	}
+	return cells;
+};
+
+var _isTableSepLine = function(line) {
+	var t = _string.trim(line);
+	if(!_string.indexOf(t, "|") || !_string.indexOf(t, "-")) return false;
+	for(i = 1; #t; 1) {
+		var b = t[i];
+		if(b != '|'# && b != '-'# && b != ':'# && b != 32 && b != 9) return false;
+	}
+	return true;
+};
+
+var _isHrLine = function(line) {
+	var t = _string.replace(_string.trim(line), " ", "");
+	if(#t < 3) return false;
+	var ch = t[1];
+	if(ch != '-'# && ch != '*'# && ch != '_'#) return false;
+	for(i = 2; #t; 1) { if(t[i] != ch) return false; }
+	return true;
+};
+
+// 解析行内 Markdown 语法，输出纯显示文本 + UTF-16 样式区间（bold/italic/code/link/strike）
+var _parseInlineMarkdown = function(src) {
+	if(!src || #src == 0) return "", {};
+	var out = {};
+	var spans = {};
+	var u16Cur = 0;
+	var i = 1;
+	var n = #src;
+
+	var pushPlain = function(seg) {
+		if(!seg || #seg == 0) return;
+		_table.push(out, seg);
+		u16Cur += _cv.utf16Len(seg);
+	};
+
+	while(i <= n) {
+		var b = src[i];
+		// 转义字符 \* \` \[ 等
+		if(b == 92/*\*/ && i < n) {
+			pushPlain(_string.slice(src, i + 1, i + 1));
+			i += 2;
+			continue;
+		}
+		// 行内代码 `code`
+		if(b == '`'#) {
+			var ce = _string.indexOf(src, "`", i + 1);
+			if(ce) {
+				var inner = _string.slice(src, i + 1, ce - 1);
+				var uLen = _cv.utf16Len(inner);
+				_table.push(spans, { start = u16Cur; len = uLen; kind = "code" });
+				pushPlain(inner);
+				i = ce + 1;
+				continue;
+			}
+		}
+		// 粗体 **text** 或 __text__
+		if(i + 1 <= n && ((b == '*'# && src[i + 1] == '*'#) || (b == '_'# && src[i + 1] == '_'#))) {
+			var delim = _string.slice(src, i, i + 1);
+			var ce = _string.indexOf(src, delim, i + 2);
+			if(ce) {
+				var inner = _string.slice(src, i + 2, ce - 1);
+				var uLen = _cv.utf16Len(inner);
+				_table.push(spans, { start = u16Cur; len = uLen; kind = "bold" });
+				pushPlain(inner);
+				i = ce + 2;
+				continue;
+			}
+		}
+		// 删除线 ~~text~~
+		if(i + 1 <= n && b == '~'# && src[i + 1] == '~'#) {
+			var ce = _string.indexOf(src, "~~", i + 2);
+			if(ce) {
+				var inner = _string.slice(src, i + 2, ce - 1);
+				var uLen = _cv.utf16Len(inner);
+				_table.push(spans, { start = u16Cur; len = uLen; kind = "strike" });
+				pushPlain(inner);
+				i = ce + 2;
+				continue;
+			}
+		}
+		// 斜体 *text*
+		if(b == '*'# && (i == n || src[i + 1] != 32)) {
+			var ce = _string.indexOf(src, "*", i + 1);
+			if(ce && ce > i + 1) {
+				var inner = _string.slice(src, i + 1, ce - 1);
+				var uLen = _cv.utf16Len(inner);
+				_table.push(spans, { start = u16Cur; len = uLen; kind = "italic" });
+				pushPlain(inner);
+				i = ce + 1;
+				continue;
+			}
+		}
+		// 图片 ![alt](url) 或 链接 [text](url)
+		if((b == '!'# && i < n && src[i + 1] == '['#) || b == '['#) {
+			var isImg = (b == '!'#);
+			var ls = isImg ? (i + 2) : (i + 1);
+			var rb = _string.indexOf(src, "]", ls);
+			if(rb && rb + 1 <= n && src[rb + 1] == '('#) {
+				var rp = _string.indexOf(src, ")", rb + 2);
+				if(rp) {
+					var label = _string.slice(src, ls, rb - 1);
+					var disp = isImg ? ("[图片: " ++ label ++ "]") : label;
+					var uLen = _cv.utf16Len(disp);
+					_table.push(spans, { start = u16Cur; len = uLen; kind = isImg ? "img" : "link" });
+					pushPlain(disp);
+					i = rp + 1;
+					continue;
+				}
+			}
+		}
+
+		// 普通 UTF-8 字符
+		var step = (b < 0x80) ? 1 : ((b < 0xE0) ? 2 : ((b < 0xF0) ? 3 : 4));
+		var seg = _string.slice(src, i, _math.min(n, i + step - 1));
+		pushPlain(seg);
+		i += step;
+	}
+	return _string.join(out, ""), spans;
+};
+
+// 解析完整 Markdown 文本为结构化块列表
+var _parseMarkdownBlocks = function(text) {
+	var blocks = {};
+	if(!text || #text == 0) return blocks;
+
+	// 按行拆分
+	var lines = {};
+	var pos = 1;
+	var len = #text;
+	while(pos <= len) {
+		var nl = _string.indexAny(text, '\r\n', pos);
+		if(!nl) {
+			_table.push(lines, _string.slice(text, pos));
+			break;
+		}
+		_table.push(lines, _string.slice(text, pos, nl - 1));
+		if(text[nl] == 13 && nl < len && text[nl + 1] == 10) pos = nl + 2;
+		else pos = nl + 1;
+	}
+
+	var i = 1;
+	var n = #lines;
+	while(i <= n) {
+		var line = lines[i];
+		var tr = _string.trim(line);
+		if(#tr == 0) { i += 1; continue; }
+
+		// 1. 围栏代码块 ```lang
+		if(_string.startWith(tr, "```") || _string.startWith(tr, "~~~")) {
+			var fence = _string.slice(tr, 1, 3);
+			var lang = _string.trim(_string.slice(tr, 4));
+			var codeLines = {};
+			i += 1;
+			while(i <= n) {
+				if(_string.startWith(_string.trim(lines[i]), fence)) { i += 1; break; }
+				_table.push(codeLines, lines[i]);
+				i += 1;
+			}
+			_table.push(blocks, { kind = "code"; lang = lang; lines = codeLines });
+			continue;
+		}
+
+		// 2. 标题 #..######
+		if(_string.startWith(tr, "#")) {
+			var lvl = 0;
+			while(lvl < 6 && lvl < #tr && tr[lvl + 1] == '#'#) lvl += 1;
+			if(lvl > 0 && (lvl == #tr || tr[lvl + 1] == 32 || tr[lvl + 1] == 9)) {
+				var titleTxt = _string.trim(_string.slice(tr, lvl + 1));
+				_table.push(blocks, { kind = "heading"; level = lvl; text = titleTxt });
+				i += 1;
+				continue;
+			}
+		}
+
+		// 3. 水平分割线
+		if(_isHrLine(tr)) {
+			_table.push(blocks, { kind = "hr" });
+			i += 1;
+			continue;
+		}
+
+		// 4. GFM 表格（当前行含 | 且下一行是 |---|---| 分隔线）
+		if(_string.indexOf(tr, "|") && i + 1 <= n && _isTableSepLine(lines[i + 1])) {
+			var headers = _splitTableCells(tr);
+			var rows = {};
+			i += 2;
+			while(i <= n) {
+				var rtr = _string.trim(lines[i]);
+				if(#rtr == 0 || !_string.indexOf(rtr, "|")) break;
+				_table.push(rows, _splitTableCells(rtr));
+				i += 1;
+			}
+			_table.push(blocks, { kind = "table"; headers = headers; rows = rows });
+			continue;
+		}
+
+		// 5. 引用块 >
+		if(_string.startWith(tr, ">")) {
+			var qLines = {};
+			while(i <= n) {
+				var qt = _string.trimLeft(lines[i], ' \t');
+				if(!_string.startWith(qt, ">")) break;
+				var body = _string.trimLeft(_string.slice(qt, 2), ' ');
+				_table.push(qLines, body);
+				i += 1;
+			}
+			_table.push(blocks, { kind = "quote"; text = _string.join(qLines, " ") });
+			continue;
+		}
+
+		// 6. 无序/有序/任务复选列表
+		var isBullet = (_string.startWith(tr, "- ") || _string.startWith(tr, "* ") || _string.startWith(tr, "+ "));
+		var ordNum, ordBody = _string.match(tr, "^(\d+)\.\s+(.*)$");
+		if(isBullet || ordNum) {
+			var listItems = {};
+			while(i <= n) {
+				var rawL = lines[i];
+				var leadSp = 0;
+				while(leadSp < #rawL && (rawL[leadSp + 1] == 32 || rawL[leadSp + 1] == 9)) leadSp += (rawL[leadSp + 1] == 9 ? 2 : 1);
+				var lt = _string.trim(rawL);
+				if(#lt == 0) break;
+				if(_string.startWith(lt, "- [ ] ") || _string.startWith(lt, "* [ ] ")) {
+					_table.push(listItems, { kind = "task_open"; indent = _math.floor(leadSp / 2); text = _string.slice(lt, 7) });
+					i += 1;
+				} elseif(_string.startWith(lt, "- [x] ") || _string.startWith(lt, "- [X] ") || _string.startWith(lt, "* [x] ")) {
+					_table.push(listItems, { kind = "task_done"; indent = _math.floor(leadSp / 2); text = _string.slice(lt, 7) });
+					i += 1;
+				} elseif(_string.startWith(lt, "- ") || _string.startWith(lt, "* ") || _string.startWith(lt, "+ ")) {
+					_table.push(listItems, { kind = "ul"; indent = _math.floor(leadSp / 2); text = _string.slice(lt, 3) });
+					i += 1;
+				} else {
+					var on2, ob2 = _string.match(lt, "^(\d+)\.\s+(.*)$");
+					if(on2) {
+						_table.push(listItems, { kind = "ol"; num = on2; indent = _math.floor(leadSp / 2); text = ob2 });
+						i += 1;
+					} else break;
+				}
+			}
+			_table.push(blocks, { kind = "list"; items = listItems });
+			continue;
+		}
+
+		// 7. 普通段落（合并连续文本行直到空行或块标记）
+		var pLines = {};
+		while(i <= n) {
+			var pt = _string.trim(lines[i]);
+			if(#pt == 0) break;
+			if(_string.startWith(pt, "#") || _string.startWith(pt, "```") || _string.startWith(pt, "~~~")
+				|| _string.startWith(pt, ">") || _isHrLine(pt)
+				|| _string.startWith(pt, "- ") || _string.startWith(pt, "* ") || _string.startWith(pt, "+ ")
+				|| _string.match(pt, "^\d+\.\s+")
+				|| (_string.indexOf(pt, "|") && i + 1 <= n && _isTableSepLine(lines[i + 1]))) {
+				if(#pLines > 0) break;
+			}
+			_table.push(pLines, pt);
+			i += 1;
+		}
+		if(#pLines > 0) _table.push(blocks, { kind = "para"; text = _string.join(pLines, " ") });
+		else i += 1;
+	}
+
+	return blocks;
+};
+
+parseMarkdownBlocks = _parseMarkdownBlocks;
+parseInlineMarkdown = _parseInlineMarkdown;
+
+class MarkdownPreviewPanel {
+	ctor() {
+		this.id = "markdown_preview";
+		this.title = "Markdown 预览";
+		this.cachedDocId = -1;
+		this.cachedDocVer = -1;
+		this.blocks = {};
+		this.scrollY = 0;
+		this.maxScrollY = 0;
+	};
+
+	scrollBy = function(dy) {
+		this.scrollY = _math.max(0, _math.min(this.maxScrollY, this.scrollY + dy));
+	};
+
+	ensureParsed = function(doc) {
+		if(!doc) { this.blocks = {}; return; }
+		if(this.cachedDocId == doc.id && this.cachedDocVer == doc.version) return;
+		this.blocks = _parseMarkdownBlocks(doc.getText());
+		this.cachedDocId = doc.id;
+		this.cachedDocVer = doc.version;
+	};
+
+	// 使用 DirectWrite 渲染带行内样式的自动换行文本块，返回真实像素高度
+	drawRichParagraph = function(renderer, rawText, x, y, maxW, fontSize, baseColor, baseWeight, theme) {
+		var plain, spans = _parseInlineMarkdown(rawText);
+		if(#plain == 0) return fontSize * 1.4;
+		var dw = renderer.dwrite;
+		var tf = dw.getTextFormat("Microsoft YaHei UI", fontSize, baseWeight || 400, 0, 0/*WRAP*/, 0, 0, 0);
+		if(!tf) return fontSize * 1.5;
+		var tl = dw.createLayout(plain, tf, _math.max(40.0, maxW), 4000.0);
+		if(!tl) return fontSize * 1.5;
+
+		for(si = 1; #spans; 1) {
+			var sp = spans[si];
+			if(sp.len <= 0) continue;
+			if(sp.kind == "bold") {
+				tl.setFontWeight(700, sp.start, sp.len);
+			} elseif(sp.kind == "italic") {
+				tl.setFontStyle(2/*ITALIC*/, sp.start, sp.len);
+			} elseif(sp.kind == "code") {
+				tl.setDrawingEffect(renderer.getBrush(theme.syntax.str || theme.accent), sp.start, sp.len);
+				tl.setFontWeight(600, sp.start, sp.len);
+			} elseif(sp.kind == "link") {
+				tl.setDrawingEffect(renderer.getBrush(theme.accent), sp.start, sp.len);
+				tl.setUnderline(true, sp.start, sp.len);
+			} elseif(sp.kind == "img") {
+				tl.setDrawingEffect(renderer.getBrush(theme.syntax.keyword2 || theme.accent), sp.start, sp.len);
+			} elseif(sp.kind == "strike") {
+				tl.setDrawingEffect(renderer.getBrush(theme.gutterFg), sp.start, sp.len);
+				tl.setFontStyle(2/*ITALIC*/, sp.start, sp.len);
+			}
+		}
+
+		var m = tl.getMetrics();
+		var h = (m && m.height > 0) ? m.height : (fontSize * 1.5);
+		if(this.visBottom === null || (y + h >= (this.visTop || 0) && y <= this.visBottom)) {
+			renderer.drawTextLayout(x, y, tl, baseColor);
+		}
+		tl.release();
+		return h;
+	};
+
+	paint = function(renderer, x, y, w, h, view, theme, lexer) {
+		if(!renderer || w < 40 || h < 40) return;
+		var doc = view ? view.doc : null;
+		this.ensureParsed(doc);
+		this.visTop = y;
+		this.visBottom = y + h;
+
+		renderer.pushClip(x, y, w, h);
+		renderer.fillRect(x, y, w, h, theme.bg);
+
+		var padX = 18;
+		var padY = 14;
+		var contentW = _math.max(80, w - padX * 2 - 8);
+		var cy = y + padY - this.scrollY;
+		var codeBg = theme.isDark ? 0xFF252529 : 0xFFF3F4F6;
+		var quoteBg = theme.isDark ? 0xFF232830 : 0xFFF0F6FC;
+		var tblHdrBg = theme.isDark ? 0xFF2C2F36 : 0xFFEAECEF;
+		var tblAltBg = theme.isDark ? 0xFF23252A : 0xFFF8F9FA;
+
+		if(#this.blocks == 0) {
+			renderer.drawText("（空 Markdown 文档 — 左侧输入 # 标题、**加粗**、代码块或表格即可实时预览）",
+				x + padX, y + padY, contentW, 40, theme.gutterFg, "Microsoft YaHei UI", 13.0, 400, 0, 0, 0, false);
+			this.maxScrollY = 0;
+			renderer.popClip();
+			return;
+		}
+
+		var headingSizes = { 23.0; 19.0; 16.0; 14.5; 13.5; 12.5 };
+
+		for(bi = 1; #this.blocks; 1) {
+			var blk = this.blocks[bi];
+
+			if(blk.kind == "heading") {
+				var fs = headingSizes[blk.level] || 13.5;
+				if(bi > 1) cy += 6;
+				var hh = this.drawRichParagraph(renderer, blk.text, x + padX, cy, contentW, fs,
+					(blk.level <= 2) ? theme.fg : (theme.syntax.keyword || theme.fg), 700, theme);
+				cy += hh + 4;
+				if(blk.level <= 2) {
+					renderer.drawLine(x + padX, cy, x + padX + contentW, cy, theme.tabBorder, 1.0);
+					cy += 6;
+				}
+				cy += 6;
+			} elseif(blk.kind == "hr") {
+				cy += 6;
+				renderer.drawLine(x + padX, cy, x + padX + contentW, cy, theme.tabBorder, 1.5);
+				cy += 14;
+			} elseif(blk.kind == "para") {
+				var ph = this.drawRichParagraph(renderer, blk.text, x + padX, cy, contentW, 13.5, theme.fg, 400, theme);
+				cy += ph + 10;
+			} elseif(blk.kind == "quote") {
+				var qPad = 10;
+				var qTextW = _math.max(60, contentW - qPad * 2 - 6);
+				var qh = 24;
+				// 先测算并绘制引用背景 + 左侧强调竖条
+				var plainQ = _parseInlineMarkdown(blk.text);
+				var tfQ = renderer.dwrite.getTextFormat("Microsoft YaHei UI", 13.0, 400, 2/*ITALIC*/, 0, 0, 0, 0);
+				if(tfQ) {
+					var tlQ = renderer.dwrite.createLayout(plainQ, tfQ, qTextW, 2000.0);
+					if(tlQ) {
+						var mq = tlQ.getMetrics();
+						qh = (mq && mq.height > 0) ? mq.height : 20;
+						renderer.fillRoundedRect(x + padX, cy, contentW, qh + qPad * 2, 4, quoteBg);
+						renderer.fillRoundedRect(x + padX, cy, 3.5, qh + qPad * 2, 1.5, theme.accent);
+						renderer.drawTextLayout(x + padX + qPad + 4, cy + qPad, tlQ, theme.gutterFg);
+						tlQ.release();
+					}
+				}
+				cy += qh + qPad * 2 + 10;
+			} elseif(blk.kind == "code") {
+				var lineH = 19;
+				var headH = (blk.lang && #blk.lang > 0) ? 22 : 8;
+				var boxH = headH + _math.max(1, #blk.lines) * lineH + 10;
+				renderer.fillRoundedRect(x + padX, cy, contentW, boxH, 6, codeBg);
+				renderer.drawRoundedRect(x + padX, cy, contentW, boxH, 6, theme.tabBorder, 1.0);
+				if(blk.lang && #blk.lang > 0) {
+					renderer.drawText(blk.lang, x + padX + 10, cy + 3, contentW - 20, 18, theme.accent, "Consolas", 11.0, 600, 0, 1/*Right*/, 2, true);
+					renderer.drawLine(x + padX + 8, cy + headH - 1, x + padX + contentW - 8, cy + headH - 1, theme.tabBorder, 0.8);
+				}
+				var ly = cy + headH + 4;
+				var codeLang = (blk.lang && #blk.lang > 0) ? _string.lower(blk.lang) : "plain";
+				var codeState = null;
+				for(li = 1; #blk.lines; 1) {
+					var cl = blk.lines[li];
+					var toks = null;
+					if(lexer && codeLang != "plain" && #cl > 0) {
+						toks, codeState = lexer.tokenizeLine(li, cl, codeLang, null, codeState);
+					}
+					if(ly + lineH >= y && ly <= y + h && #cl > 0) {
+						var tfC = renderer.dwrite.getTextFormat("Consolas", 12.5, 400, 0, 1/*NO_WRAP*/, 0, 0, 0);
+						if(tfC) {
+							var tlC = renderer.dwrite.createLayout(cl, tfC, contentW - 20, lineH + 4);
+							if(tlC) {
+								if(toks && #toks > 0) {
+									var b2u16 = {};
+									var u16 = 0; var bi2 = 1; var clLen = #cl;
+									while(bi2 <= clLen) {
+										b2u16[bi2 - 1] = u16;
+										var cb = cl[bi2];
+										if(cb < 0x80) { bi2 += 1; u16 += 1; }
+										elseif(cb < 0xE0) { bi2 += 2; u16 += 1; }
+										elseif(cb < 0xF0) { bi2 += 3; u16 += 1; }
+										else { bi2 += 4; u16 += 2; }
+									}
+									b2u16[clLen] = u16;
+									for(ti = 1; #toks; 1) {
+										var tk = toks[ti];
+										var col = theme.syntax[tk.kind] || theme.fg;
+										var uStart = b2u16[_math.max(0, tk.start)];
+										var uEnd   = b2u16[_math.min(clLen, tk.end)];
+										if(uStart !== null && uEnd !== null && uEnd > uStart) {
+											tlC.setDrawingEffect(renderer.getBrush(col), uStart, uEnd - uStart);
+										}
+									}
+								}
+								renderer.drawTextLayout(x + padX + 10, ly, tlC, theme.fg);
+								tlC.release();
+							}
+						}
+					}
+					ly += lineH;
+				}
+				cy += boxH + 10;
+			} elseif(blk.kind == "list") {
+				for(li = 1; #blk.items; 1) {
+					var it = blk.items[li];
+					var indX = x + padX + (it.indent || 0) * 18;
+					var txtX = indX + 20;
+					var txtW = _math.max(60, x + padX + contentW - txtX);
+					if(it.kind == "ul") {
+						renderer.fillCircle(indX + 8, cy + 9, 2.5, theme.accent);
+					} elseif(it.kind == "ol") {
+						renderer.drawText(tostring(it.num) ++ ".", indX, cy, 18, 20, theme.accent, "Segoe UI", 12.5, 600, 0, 1, 0, true);
+					} elseif(it.kind == "task_open") {
+						renderer.drawRoundedRect(indX + 2, cy + 3, 12, 12, 2, theme.gutterFg, 1.3);
+					} elseif(it.kind == "task_done") {
+						renderer.fillRoundedRect(indX + 2, cy + 3, 12, 12, 2, theme.accent);
+						renderer.drawLine(indX + 4.5, cy + 9, indX + 7, cy + 11.5, 0xFFFFFFFF, 1.6);
+						renderer.drawLine(indX + 7, cy + 11.5, indX + 11.5, cy + 5.5, 0xFFFFFFFF, 1.6);
+					}
+					var lh = this.drawRichParagraph(renderer, it.text, txtX, cy, txtW, 13.0,
+						(it.kind == "task_done") ? theme.gutterFg : theme.fg, 400, theme);
+					cy += lh + 4;
+				}
+				cy += 6;
+			} elseif(blk.kind == "table") {
+				var cols = _math.max(1, #blk.headers);
+				var colW = _math.floor(contentW / cols);
+				var rowH = 28;
+				var tblW = colW * cols;
+				var tblH = (1 + #blk.rows) * rowH;
+
+				// 表头
+				renderer.fillRect(x + padX, cy, tblW, rowH, tblHdrBg);
+				for(c = 1; cols; 1) {
+					var cx = x + padX + (c - 1) * colW;
+					var hTxt = _parseInlineMarkdown(blk.headers[c] || "");
+					renderer.drawText(hTxt, cx + 8, cy, colW - 14, rowH, theme.fg, "Microsoft YaHei UI", 12.5, 600, 0, 0, 2, true);
+					if(c > 1) renderer.drawLine(cx, cy, cx, cy + tblH, theme.tabBorder, 1.0);
+				}
+				renderer.drawLine(x + padX, cy + rowH, x + padX + tblW, cy + rowH, theme.tabBorder, 1.2);
+
+				// 数据行
+				for(ri = 1; #blk.rows; 1) {
+					var ry = cy + ri * rowH;
+					if((ri % 2) == 0) renderer.fillRect(x + padX, ry, tblW, rowH, tblAltBg);
+					var rowCells = blk.rows[ri];
+					for(c = 1; cols; 1) {
+						var cx = x + padX + (c - 1) * colW;
+						var cTxt = _parseInlineMarkdown(rowCells[c] || "");
+						renderer.drawText(cTxt, cx + 8, ry, colW - 14, rowH, theme.fg, "Microsoft YaHei UI", 12.0, 400, 0, 0, 2, true);
+					}
+					renderer.drawLine(x + padX, ry + rowH, x + padX + tblW, ry + rowH, theme.tabBorder, 0.8);
+				}
+				renderer.drawRect(x + padX, cy, tblW, tblH, theme.tabBorder, 1.0);
+				cy += tblH + 12;
+			}
+		}
+
+		var totalH = (cy + this.scrollY) - y + padY;
+		this.maxScrollY = _math.max(0, totalH - h);
+		if(this.scrollY > this.maxScrollY) this.scrollY = this.maxScrollY;
+
+		// 右侧柔和滚动条
+		if(this.maxScrollY > 0) {
+			var trackH = _math.max(20, h - 12);
+			var thumbH = _math.max(24, trackH * (h / _math.max(h, totalH)));
+			var thumbY = y + 6 + (trackH - thumbH) * (this.scrollY / this.maxScrollY);
+			renderer.fillRoundedRect(x + w - 6, thumbY, 4, thumbH, 2, theme.tabBorder);
+		}
+
+		renderer.popClip();
+	};
+}

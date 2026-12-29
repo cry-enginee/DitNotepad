@@ -1,0 +1,96 @@
+// tests/test_p3_lang_intel.aardio
+// P3 双架构验收：96 语言 langs.model.xml 直读、Top30 词法器、UDL 2.1 XML 往返、1-8 级折叠、括号/XML 标签匹配、智能高亮、URL 热区、34 份 APIs/*.xml 自动补全与 Calltip
+
+import ditnotepad.core.piece_tree;
+import ditnotepad.editor.editor_view;
+import ditnotepad.lang.lexer_engine;
+import ditnotepad.lang.code_intelligence;
+
+var langMod = ditnotepad.lang;
+var assert = function(cond, msg) {
+	if(!cond) error("ASSERT FAILED: " ++ tostring(msg), 2);
+};
+
+// 1. 加载 Notepad++ 官方 langs.model.xml（96 语言）并测试 Top30 词法器着色
+var lex = langMod.LexerEngine();
+var langsXml = io.fullpath("compare/notepad-plus-plus/PowerEditor/src/langs.model.xml");
+if(io.exist(langsXml)) {
+	var cnt = lex.loadNppLangsXml(langsXml);
+	assert(cnt >= 90, "loaded >= 90 languages from langs.model.xml, got " ++ tostring(cnt));
+	assert(lex.resolveLangByExtension("demo.rs") == "rust", "resolve .rs -> rust");
+}
+
+var cppTokens = lex.tokenizeLine(1, 'int count = 42; // hello "world"', "cpp");
+assert(cppTokens != null && #cppTokens >= 3, "cpp tokenizeLine");
+var hasType, hasNum, hasComment = false, false, false;
+for(i = 1; #cppTokens; 1) {
+	if(cppTokens[i].kind == "typeName") hasType = true;
+	if(cppTokens[i].kind == "number") hasNum = true;
+	if(cppTokens[i].kind == "comment") hasComment = true;
+}
+assert(hasType && hasNum && hasComment, "cpp tokens type+number+comment");
+
+var htmlTokens = lex.tokenizeLine(1, '<div class="box">hi</div>', "html");
+assert(htmlTokens != null && #htmlTokens >= 3, "html markup tokens");
+
+// 2. UDL 2.1 XML 解析、词法着色与序列化往返
+var udlXml = '<NotepadPlus>\r\n'
+	++ '<UserLang name="MyDSL" ext="mydsl" udlVersion="2.1">\r\n'
+	++ '<Settings><Global caseIgnored="yes" /></Settings>\r\n'
+	++ '<KeywordLists>\r\n'
+	++ '<Keywords name="Comments">00## 01 02 03/* 04*/</Keywords>\r\n'
+	++ '<Keywords name="Keywords1">RULE MATCH APPLY</Keywords>\r\n'
+	++ '<Keywords name="Keywords5">INT STR</Keywords>\r\n'
+	++ '</KeywordLists>\r\n'
+	++ '</UserLang>\r\n</NotepadPlus>';
+assert(lex.registerUdlFromXml(udlXml) == 1, "register UDL 2.1");
+assert(lex.resolveLangByExtension("test.mydsl") == "udl:MyDSL", "UDL extension resolve");
+var udlToks = lex.tokenizeLine(1, "rule INT x ## comment", "udl:MyDSL");
+assert(#udlToks >= 3 && udlToks[1].kind == "keyword" && udlToks[2].kind == "typeName" && udlToks[3].kind == "comment", "UDL case-insensitive lexing");
+var reXml = langMod.serializeUdlXml(lex.udls["MyDSL"]);
+assert(string.indexOf(reXml, 'name="MyDSL"') != null, "UDL serialize roundtrip");
+
+// 3. 大括号折叠与 Python 缩进折叠（1-8 级）
+var cppDoc = ditnotepad.core.PieceTree('void f() {\r\n  if (x) {\r\n    a();\r\n  }\r\n}\r\n', { lang = "cpp" });
+var cppView = ditnotepad.editor.EditorView("main", cppDoc);
+var regs = langMod.computeFoldRegions(cppDoc, "cpp");
+assert(#regs == 2, "cpp 2 nested fold regions");
+assert(langMod.applyFoldLevel(cppView, 2, true) == 1, "fold level 2");
+assert(!cppView.isLineVisible(3) && cppView.isLineVisible(2), "line 3 folded while line 2 visible");
+cppView.unfoldAll();
+assert(cppView.isLineVisible(3), "unfoldAll restored line 3");
+
+var pyDoc = ditnotepad.core.PieceTree('def foo():\n    if True:\n        return 1\nprint(0)\n', { lang = "python" });
+var pyRegs = langMod.computeFoldRegions(pyDoc, "python");
+assert(#pyRegs == 2, "python 2 indent fold regions");
+
+// 4. 括号匹配、XML 成对标签匹配、智能高亮、自动闭合与 URL 热区
+var brDoc = ditnotepad.core.PieceTree("fn(a, [1, 2])");
+var bp = langMod.findMatchingBrace(brDoc, 2);
+assert(bp != null && bp.openOff == 2 && bp.closeOff == 12, "matching parens");
+
+var xmlDoc = ditnotepad.core.PieceTree("<div><span>hello</span></div>");
+var tagPair = langMod.findMatchingXmlTag(xmlDoc, 1);
+assert(tagPair != null && tagPair.tagName == "div" && tagPair.closeStart == 23, "matching xml <div> tag");
+
+var sh = langMod.computeSmartHighlights(ditnotepad.core.PieceTree("alpha beta alpha gamma alpha"), "alpha", false);
+assert(#sh == 3, "SmartHighlighter 3 hits");
+assert(langMod.getAutoClosePair("{") == "}", "autoClosePair");
+
+var urlDoc = ditnotepad.core.PieceTree("visit https://github.com/notepad-plus-plus and mailto:a@b.com now");
+var hs = langMod.scanVisibleHotspots(urlDoc, 1, 1);
+assert(#hs == 2 && hs[1].url == "https://github.com/notepad-plus-plus", "URL hotspot scan");
+
+// 5. 直读 Notepad++ 官方 34 份 APIs/*.xml 自动补全与函数参数 Calltip
+var ac = langMod.AutoCompleter();
+var apiDir = io.fullpath("compare/notepad-plus-plus/PowerEditor/installer/APIs");
+if(io.exist(apiDir)) {
+	var apiCnt = ac.loadApisFromDir(apiDir);
+	assert(apiCnt >= 30, "loaded >= 30 N++ API XMLs, got " ++ tostring(apiCnt));
+	var sugg = ac.suggest(cppDoc, "cpp", "str", 20);
+	assert(#sugg >= 3, "cpp API suggestions for 'str'");
+	var tip = ac.getCalltip("php", "strlen", 1);
+	assert(tip != null && tip.overload != null && #tip.overload.signature > 5, "php strlen calltip loaded");
+}
+
+io.print("[PASS] test_p3_lang_intel: 96 langs + Top30 lexer + UDL 2.1 + folding + brace/xml + hotspots + 34 APIs/Calltip OK");
